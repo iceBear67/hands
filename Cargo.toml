@@ -1,0 +1,42 @@
+[package]
+name = "bb-hands"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "hand"
+path = "src/main.rs"
+
+[dependencies]
+agent-client-protocol-schema = "1.26"
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+futures = "0.3"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+http = "1"
+ignore = "0.4"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+rmcp = { version = "3.17", features = ["server", "client", "macros", "transport-streamable-http-client-reqwest"] }
+russh = "0.67"
+russh-sftp = "4"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sse-stream = "0.3"
+ssh2-config = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yamux = "0.14"
+
+[dev-dependencies]
+axum = "0.8"
+rmcp = { version = "3.17", features = ["server", "client", "macros", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
+tempfile = "3"

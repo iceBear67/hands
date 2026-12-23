@@ -1,0 +1,1407 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::StreamExt;
+use futures::channel::mpsc as futures_mpsc;
+use futures::stream::Stream;
+use rmcp::handler::server::common::schema_for_type;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData as McpError, ServerHandler};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command as TokioCommand;
+
+fn hand_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hand"))
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn current_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .expect("USER env var")
+}
+
+struct TestSshd {
+    _dir: TempDir,
+    port: u16,
+    client_key: PathBuf,
+    known_hosts: PathBuf,
+    child: Child,
+}
+
+impl TestSshd {
+    async fn start() -> Self {
+        let dir = TempDir::new().expect("create sshd tempdir");
+        let port = free_port();
+        let host_key = dir.path().join("host_ed25519");
+        let client_key = dir.path().join("client_ed25519");
+
+        for key_path in [&host_key, &client_key] {
+            let status = StdCommand::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(key_path)
+                .status()
+                .expect("run ssh-keygen");
+            assert!(status.success(), "ssh-keygen failed");
+        }
+
+        let client_pub =
+            std::fs::read_to_string(dir.path().join("client_ed25519.pub")).expect("read client pub");
+        let auth_keys = dir.path().join("authorized_keys");
+        std::fs::write(&auth_keys, client_pub).expect("write authorized_keys");
+
+        let host_pub =
+            std::fs::read_to_string(dir.path().join("host_ed25519.pub")).expect("read host pub");
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {host_pub}"))
+            .expect("write known_hosts");
+
+        let sftp_server = if Path::new("/usr/lib/ssh/sftp-server").exists() {
+            "/usr/lib/ssh/sftp-server"
+        } else if Path::new("/usr/lib/openssh/sftp-server").exists() {
+            "/usr/lib/openssh/sftp-server"
+        } else {
+            panic!("could not locate sftp-server binary");
+        };
+
+        let sshd_config_path = dir.path().join("sshd_config");
+        let pid_file = dir.path().join("sshd.pid");
+        let sshd_config = format!(
+            "Port {port}\n\
+             ListenAddress 127.0.0.1\n\
+             HostKey {}\n\
+             AuthorizedKeysFile {}\n\
+             PidFile {}\n\
+             Subsystem sftp {sftp_server}\n\
+             UsePAM no\n\
+             StrictModes no\n\
+             PasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\n\
+             AllowTcpForwarding yes\n\
+             PrintMotd no\n\
+             LogLevel ERROR\n",
+            host_key.display(),
+            auth_keys.display(),
+            pid_file.display()
+        );
+        std::fs::write(&sshd_config_path, sshd_config).expect("write sshd_config");
+
+        let child = StdCommand::new("/usr/bin/sshd")
+            .args(["-D", "-e", "-f"])
+            .arg(&sshd_config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /usr/bin/sshd");
+
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return Self {
+                    _dir: dir,
+                    port,
+                    client_key,
+                    known_hosts,
+                    child,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("sshd failed to start listening on port {port}");
+    }
+
+    fn write_ssh_config(&self, path: &Path, extra_blocks: &str) {
+        let user = current_user();
+        let content = format!(
+            "Host testbox\n\
+               HostName 127.0.0.1\n\
+               Port {}\n\
+               User {user}\n\
+               IdentityFile {}\n\
+               IdentitiesOnly yes\n\
+               IdentityAgent none\n\
+               UserKnownHostsFile {}\n\
+               StrictHostKeyChecking yes\n\
+             {extra_blocks}\n",
+            self.port,
+            self.client_key.display(),
+            self.known_hosts.display()
+        );
+        std::fs::write(path, content).expect("write ssh_config");
+    }
+}
+
+impl Drop for TestSshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn send_json_line(
+    stdin: &mut tokio::process::ChildStdin,
+    val: &Value,
+) {
+    let mut s = serde_json::to_string(val).unwrap();
+    s.push('\n');
+    stdin.write_all(s.as_bytes()).await.unwrap();
+    stdin.flush().await.unwrap();
+}
+
+async fn recv_json_line(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+) -> Value {
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(20), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for ACP response")
+        .expect("read line");
+    assert!(n > 0, "unexpected EOF waiting for ACP response");
+    serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
+}
+
+// Python ACP agent used for real IPC testing:
+// - Returns received initialize params (to assert clientCapabilities stripping)
+// - On session/new / session/load / session/fork / session/resume, records cwd & mcpServers & env
+// - On custom method `test/mcp_call`, spawns the specified stdio McpServer from session setup,
+//   runs MCP initialize + notifications/initialized + tools/list + tools/call, and returns the results.
+const ACP_AGENT_SCRIPT: &str = r#"
+import json
+import os
+import subprocess
+import sys
+
+state = {
+    "cwd": os.getcwd(),
+    "env": {k: os.environ.get(k) for k in ["STATIC_VAR", "PASS_VAR", "CLI_VAR"]},
+    "sessions": {},
+    "mcp_servers": {},
+}
+
+def call_mcp_stdio(server_cfg, calls):
+    env = os.environ.copy()
+    for item in server_cfg.get("env", []):
+        env[item["name"]] = item["value"]
+    proc = subprocess.Popen(
+        [server_cfg["command"]] + server_cfg.get("args", []),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    def send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+    def recv():
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                err = proc.stderr.read()
+                raise RuntimeError(f"MCP EOF; stderr={err}")
+            line = line.strip()
+            if not line:
+                continue
+            return json.loads(line)
+
+    send({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test-acp-agent", "version": "0.1.0"},
+        },
+    })
+    init_resp = recv()
+    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    tools_resp = recv()
+
+    call_results = []
+    req_id = 10
+    for c in calls:
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": c["name"], "arguments": c.get("arguments", {})},
+        })
+        resp = recv()
+        call_results.append(resp)
+        req_id += 1
+
+    proc.stdin.close()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    return {"init": init_resp, "tools": tools_resp, "calls": call_results}
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "receivedParams": params,
+                "agentCwd": state["cwd"],
+                "agentEnv": state["env"],
+            },
+        }
+    elif method in ("session/new", "session/load", "session/fork", "session/resume"):
+        for s in params.get("mcpServers", []):
+            state["mcp_servers"][s["name"]] = s
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "method": method,
+                "receivedCwd": params.get("cwd"),
+                "mcpServers": params.get("mcpServers", []),
+            },
+        }
+    elif method == "test/mcp_call":
+        srv = state["mcp_servers"][params["server"]]
+        out = call_mcp_stdio(srv, params.get("calls", []))
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": out}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"echoMethod": method}}
+
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+// Real host stdio MCP server (Python) for remote-mode testing
+const HOST_STDIO_MCP_SCRIPT: &str = r#"
+import json
+import os
+import sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "host-stdio-mcp", "version": "1.0.0"},
+            },
+        }
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": "host_stdio_echo",
+                    "description": "Echo message with MCP_CUSTOM_ENV",
+                    "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}},
+                }]
+            },
+        }
+    elif method == "tools/call":
+        args = msg["params"].get("arguments", {})
+        val = f"{args.get('msg', '')}:{os.environ.get('MCP_CUSTOM_ENV', '')}"
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": val}], "isError": False},
+        }
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[derive(Clone)]
+struct TestHttpMcpServer;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AddArgs {
+    a: i64,
+    b: i64,
+}
+
+impl ServerHandler for TestHttpMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut cfg = ServerConfig::default();
+        cfg.capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut info = Implementation::default();
+        info.name = "host-http-mcp".to_string();
+        info.version = "1.0.0".to_string();
+        cfg.server_info = info;
+        cfg
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let mut res = ListToolsResult::default();
+        res.tools = vec![Tool::new(
+            "host_http_add",
+            "Add two integers on host HTTP MCP server",
+            schema_for_type::<AddArgs>(),
+        )];
+        Ok(res)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if request.name.as_ref() != "host_http_add" {
+            return Err(McpError::invalid_params("unknown tool", None));
+        }
+        let args: AddArgs =
+            serde_json::from_value(Value::Object(request.arguments.unwrap_or_default()))
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!("{}", args.a + args.b))]).into())
+    }
+}
+
+async fn start_host_http_mcp_server() -> (String, tokio::task::JoinHandle<()>) {
+    let service = StreamableHttpService::new(
+        || Ok(TestHttpMcpServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+
+    let router = Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                let auth = req
+                    .headers()
+                    .get("x-test-auth")
+                    .and_then(|v| v.to_str().ok());
+                if auth != Some("secret-http-token") {
+                    return axum::response::IntoResponse::into_response((
+                        StatusCode::UNAUTHORIZED,
+                        "missing X-Test-Auth header",
+                    ));
+                }
+                next.run(req).await
+            },
+        ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http mcp");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}/mcp"), handle)
+}
+
+#[derive(Clone)]
+struct SseState {
+    sessions: Arc<tokio::sync::Mutex<HashMap<String, futures_mpsc::UnboundedSender<String>>>>,
+}
+
+async fn sse_handler(
+    headers: HeaderMap,
+    State(state): State<SseState>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let token = headers.get("x-sse-token").and_then(|v| v.to_str().ok());
+    if token != Some("secret-sse-token") {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let (tx, rx) = futures_mpsc::unbounded::<String>();
+    let session_id = "sess-1".to_string();
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), tx);
+
+    let endpoint_event = futures::stream::once(async move {
+        Ok::<Event, Infallible>(
+            Event::default()
+                .event("endpoint")
+                .data(format!("/message?session={session_id}")),
+        )
+    });
+    let msg_stream = rx.map(|data| Ok::<Event, Infallible>(Event::default().event("message").data(data)));
+    Ok(Sse::new(endpoint_event.chain(msg_stream)))
+}
+
+async fn sse_post_handler(
+    headers: HeaderMap,
+    State(state): State<SseState>,
+    Json(msg): Json<Value>,
+) -> StatusCode {
+    let token = headers.get("x-sse-token").and_then(|v| v.to_str().ok());
+    if token != Some("secret-sse-token") {
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = msg.get("id").cloned();
+    let reply = match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "host-sse-mcp", "version": "1.0.0"}
+            }
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [{
+                    "name": "host_sse_greet",
+                    "description": "Greet via legacy SSE",
+                    "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}}
+                }]
+            }
+        })),
+        "tools/call" => {
+            let who = msg["params"]["arguments"]["who"]
+                .as_str()
+                .unwrap_or("world");
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": format!("hello-sse-{who}")}],
+                    "isError": false
+                }
+            }))
+        }
+        _ => None,
+    };
+
+    if let Some(r) = reply {
+        if let Some(tx) = state.sessions.lock().await.get("sess-1") {
+            let _ = tx.unbounded_send(serde_json::to_string(&r).unwrap());
+        }
+    }
+    StatusCode::ACCEPTED
+}
+
+async fn start_host_sse_mcp_server() -> (String, tokio::task::JoinHandle<()>) {
+    let state = SseState {
+        sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+    };
+    let router = Router::new()
+        .route("/sse", get(sse_handler))
+        .route("/message", post(sse_post_handler))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sse mcp");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}/sse"), handle)
+}
+
+#[tokio::test]
+async fn test_local_mode_e2e_provision_and_right_mcp_tools() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    // Seed .gitignore and .git directory in remote workspace to verify grep & glob respect them
+    std::fs::write(remote_workspace.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(remote_workspace.join("ignored.txt"), "needle_secret\n").unwrap();
+    std::fs::create_dir_all(remote_workspace.join(".git")).unwrap();
+    std::fs::write(remote_workspace.join(".git/HEAD"), "needle_git_internal\n").unwrap();
+
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("local-profile.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+strip_client_capabilities = true
+env_passthrough = ["PASS_VAR"]
+
+[agent.env]
+STATIC_VAR = "from_profile"
+
+[remote_mcp]
+server_name = "remote_tools"
+shell = ["/bin/sh", "-c"]
+tools = ["read", "write", "edit", "grep", "glob", "bash"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            remote_workspace.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "--env",
+            "CLI_VAR=from_cli",
+            "ssh://testbox",
+        ])
+        .env("PASS_VAR", "from_passthrough")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left");
+
+    let left_pid = child.id().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Verify initialize strips fs & terminal capabilities and passes env vars
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true
+                }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_json_line(&mut stdout).await;
+    let caps = &init_resp["result"]["receivedParams"]["clientCapabilities"];
+    assert_eq!(caps["fs"]["readTextFile"], json!(false));
+    assert_eq!(caps["fs"]["writeTextFile"], json!(false));
+    assert_eq!(caps["terminal"], json!(false));
+    assert_eq!(init_resp["result"]["agentEnv"]["STATIC_VAR"], json!("from_profile"));
+    assert_eq!(init_resp["result"]["agentEnv"]["PASS_VAR"], json!("from_passthrough"));
+    assert_eq!(init_resp["result"]["agentEnv"]["CLI_VAR"], json!("from_cli"));
+
+    // 2. Verify session/new preserves existing mcpServers and appends right-hand MCP server
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": "/local/ignored",
+                "mcpServers": [
+                    { "name": "existing_local", "command": "/bin/true", "args": [], "env": [] }
+                ]
+            }
+        }),
+    )
+    .await;
+    let sess_resp = recv_json_line(&mut stdout).await;
+    let servers = sess_resp["result"]["mcpServers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0]["name"], json!("existing_local"));
+    assert_eq!(servers[1]["name"], json!("remote_tools"));
+
+    // Verify provisioned right-hand binary exists in remote_cache
+    let entries: Vec<_> = std::fs::read_dir(&remote_cache)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(entries.len(), 1, "expected exactly 1 provisioned hand-<hash> binary");
+    let provisioned_path = entries[0].path();
+    let provisioned_ino = std::fs::metadata(&provisioned_path).unwrap().ino();
+
+    // 3. Exercise all 6 right-hand MCP tools end-to-end through mcp-bridge -> UDS -> yamux -> SSH -> hand right
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote_tools",
+                "calls": [
+                    { "name": "write", "arguments": { "path": "sub/hello.txt", "content": "alpha\nbeta\ngamma\nbeta\n" } },
+                    { "name": "read", "arguments": { "path": "sub/hello.txt", "offset": 2, "limit": 2 } },
+                    { "name": "edit", "arguments": { "path": "sub/hello.txt", "old_string": "beta", "new_string": "BETA" } },
+                    { "name": "edit", "arguments": { "path": "sub/hello.txt", "old_string": "beta", "new_string": "BETA", "replace_all": true } },
+                    { "name": "edit", "arguments": { "path": "sub/hello.txt", "old_string": "gamma", "new_string": "needle_found" } },
+                    { "name": "grep", "arguments": { "pattern": "NEEDLE", "case_insensitive": true } },
+                    { "name": "glob", "arguments": { "pattern": "**/*.txt" } },
+                    { "name": "bash", "arguments": { "command": "pwd && echo ok_bash" } },
+                    { "name": "bash", "arguments": { "command": "sleep 5", "timeout_secs": 1 } }
+                ]
+            }
+        }),
+    )
+    .await;
+    let mcp_resp = recv_json_line(&mut stdout).await;
+    let tools = mcp_resp["result"]["tools"]["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tool_names, vec!["read", "write", "edit", "grep", "glob", "bash"]);
+
+    let calls = mcp_resp["result"]["calls"].as_array().unwrap();
+    // write
+    assert_eq!(calls[0]["result"]["isError"], json!(false));
+    // read offset=2 limit=2
+    assert_eq!(
+        calls[1]["result"]["content"][0]["text"].as_str().unwrap(),
+        "2\tbeta\n3\tgamma\n"
+    );
+    // edit non-unique without replace_all -> error
+    assert_eq!(calls[2]["result"]["isError"], json!(true));
+    // edit replace_all -> success
+    assert_eq!(calls[3]["result"]["isError"], json!(false));
+    // edit single -> success
+    assert_eq!(calls[4]["result"]["isError"], json!(false));
+    // grep respects .gitignore (ignored.txt skipped!) and skips .git/
+    let grep_text = calls[5]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(grep_text.contains("sub/hello.txt:3:needle_found"), "grep={grep_text}");
+    assert!(!grep_text.contains("ignored.txt"), "grep leaked gitignored file: {grep_text}");
+    assert!(!grep_text.contains(".git"), "grep traversed .git directory: {grep_text}");
+    // glob respects .gitignore
+    let glob_text = calls[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(glob_text.trim(), "sub/hello.txt");
+    // bash returns exit_code 0, workspace pwd, and stdout
+    let bash_text = calls[7]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(bash_text.contains("exit_code: 0"), "bash={bash_text}");
+    assert!(bash_text.contains("ok_bash"), "bash={bash_text}");
+    assert!(
+        bash_text.contains(remote_workspace.to_str().unwrap()),
+        "bash cwd mismatch: {bash_text}"
+    );
+    // bash timeout kills process group and reports error
+    assert_eq!(calls[8]["result"]["isError"], json!(true));
+    assert!(
+        calls[8]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
+
+    // 4. Close client stdin -> clean exit & socket cleanup
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left did not exit after stdin EOF")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
+    assert!(
+        !PathBuf::from(format!("/tmp/hand-left-{left_pid}.sock")).exists(),
+        "left UDS socket was not cleaned up"
+    );
+
+    // 5. Second run must reuse cached remote binary without re-uploading (same inode)
+    let mut child2 = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "testbox",
+        ])
+        .env("PASS_VAR", "from_passthrough")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn second hand left");
+
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let mut stdout2 = BufReader::new(child2.stdout.take().unwrap());
+    send_json_line(
+        &mut stdin2,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout2).await;
+    drop(stdin2);
+    let status2 = tokio::time::timeout(Duration::from_secs(10), child2.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status2.success());
+    assert_eq!(
+        std::fs::metadata(&provisioned_path).unwrap().ino(),
+        provisioned_ino,
+        "cached right-hand binary was unexpectedly re-uploaded"
+    );
+}
+
+#[tokio::test]
+async fn test_remote_mode_e2e_host_mcp_stdio_http_sse() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-agent-cwd");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("remote_acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let host_stdio_script = work.path().join("host_stdio_mcp.py");
+    std::fs::write(&host_stdio_script, HOST_STDIO_MCP_SCRIPT).unwrap();
+
+    let (http_mcp_url, http_handle) = start_host_http_mcp_server().await;
+    let (sse_mcp_url, sse_handle) = start_host_sse_mcp_server().await;
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("remote-profile.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "remote"
+
+[provision]
+remote_cache_dir = "{}"
+
+[backend]
+type = "ssh"
+target = "testbox"
+ssh_config = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+env_passthrough = ["PASS_VAR"]
+
+[agent.env]
+STATIC_VAR = "remote_static_val"
+"#,
+            remote_cache.display(),
+            ssh_cfg.display(),
+            agent_script.display(),
+            remote_workspace.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--env",
+            "CLI_VAR=remote_cli_val",
+        ])
+        .env("PASS_VAR", "remote_pass_val")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left (remote mode)");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. initialize: verify capabilities stripped AND remote agent received cwd + env vars
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true
+                }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_json_line(&mut stdout).await;
+    let caps = &init_resp["result"]["receivedParams"]["clientCapabilities"];
+    assert_eq!(caps["fs"]["readTextFile"], json!(false));
+    assert_eq!(caps["fs"]["writeTextFile"], json!(false));
+    assert_eq!(caps["terminal"], json!(false));
+    assert_eq!(
+        init_resp["result"]["agentCwd"],
+        json!(std::fs::canonicalize(&remote_workspace).unwrap().to_str().unwrap())
+    );
+    assert_eq!(init_resp["result"]["agentEnv"]["STATIC_VAR"], json!("remote_static_val"));
+    assert_eq!(init_resp["result"]["agentEnv"]["PASS_VAR"], json!("remote_pass_val"));
+    assert_eq!(init_resp["result"]["agentEnv"]["CLI_VAR"], json!("remote_cli_val"));
+
+    // 2. session/new with Stdio, Streamable HTTP, and Legacy SSE host MCP servers
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": "/should/be/overwritten",
+                "mcpServers": [
+                    {
+                        "name": "host_stdio",
+                        "command": "python3",
+                        "args": ["-u", host_stdio_script.to_str().unwrap()],
+                        "env": [{ "name": "MCP_CUSTOM_ENV", "value": "stdio_env_ok" }]
+                    },
+                    {
+                        "type": "http",
+                        "name": "host_http",
+                        "url": http_mcp_url,
+                        "headers": [{ "name": "X-Test-Auth", "value": "secret-http-token" }]
+                    },
+                    {
+                        "type": "sse",
+                        "name": "host_sse",
+                        "url": sse_mcp_url,
+                        "headers": [{ "name": "X-Sse-Token", "value": "secret-sse-token" }]
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let sess_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        sess_resp["result"]["receivedCwd"],
+        json!(std::fs::canonicalize(&remote_workspace).unwrap().to_str().unwrap())
+    );
+    let rewritten = sess_resp["result"]["mcpServers"].as_array().unwrap();
+    assert_eq!(rewritten.len(), 3);
+    for (srv, expected_name) in rewritten.iter().zip(["host_stdio", "host_http", "host_sse"]) {
+        assert_eq!(srv["name"], json!(expected_name));
+        assert!(srv["command"].as_str().unwrap().contains("hand-"));
+        assert_eq!(srv["args"][0], json!("mcp-bridge"));
+        assert!(srv["args"][4].as_str().unwrap().starts_with("left:"));
+    }
+
+    // 3. Call host stdio MCP server from remote agent through reverse yamux stream
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "host_stdio",
+                "calls": [{ "name": "host_stdio_echo", "arguments": { "msg": "ping" } }]
+            }
+        }),
+    )
+    .await;
+    let stdio_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        stdio_resp["result"]["calls"][0]["result"]["content"][0]["text"],
+        json!("ping:stdio_env_ok")
+    );
+
+    // 4. Call host Streamable HTTP MCP server from remote agent through reverse yamux stream
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "host_http",
+                "calls": [{ "name": "host_http_add", "arguments": { "a": 19, "b": 23 } }]
+            }
+        }),
+    )
+    .await;
+    let http_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        http_resp["result"]["calls"][0]["result"]["content"][0]["text"],
+        json!("42")
+    );
+
+    // 5. Call host legacy HTTP+SSE MCP server from remote agent through reverse yamux stream
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "host_sse",
+                "calls": [{ "name": "host_sse_greet", "arguments": { "who": "bb-hands" } }]
+            }
+        }),
+    )
+    .await;
+    let sse_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        sse_resp["result"]["calls"][0]["result"]["content"][0]["text"],
+        json!("hello-sse-bb-hands")
+    );
+
+    // 6. Verify session/resume also rewrites cwd and mcpServers
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/resume",
+            "params": {
+                "sessionId": "s-1",
+                "cwd": "/other",
+                "mcpServers": [
+                    {
+                        "name": "host_stdio_2",
+                        "command": "python3",
+                        "args": ["-u", host_stdio_script.to_str().unwrap()],
+                        "env": []
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let resume_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        resume_resp["result"]["receivedCwd"],
+        json!(std::fs::canonicalize(&remote_workspace).unwrap().to_str().unwrap())
+    );
+    assert_eq!(resume_resp["result"]["mcpServers"][0]["name"], json!("host_stdio_2"));
+    assert_eq!(resume_resp["result"]["mcpServers"][0]["args"][0], json!("mcp-bridge"));
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left (remote) did not exit after stdin EOF")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
+
+    http_handle.abort();
+    sse_handle.abort();
+}
+
+#[tokio::test]
+async fn test_ssh_proxy_command_proxy_jump_and_fail_fast_checks() {
+    let sshd_jump = TestSshd::start().await;
+    let sshd_target = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let user = current_user();
+    let ssh_cfg = work.path().join("ssh_config");
+    let combined_known_hosts = work.path().join("known_hosts_combined");
+    let kh1 = std::fs::read_to_string(&sshd_jump.known_hosts).unwrap();
+    let kh2 = std::fs::read_to_string(&sshd_target.known_hosts).unwrap();
+    std::fs::write(&combined_known_hosts, format!("{kh1}{kh2}")).unwrap();
+
+    let empty_known_hosts = work.path().join("known_hosts_empty");
+    std::fs::write(&empty_known_hosts, "").unwrap();
+
+    std::fs::write(
+        &ssh_cfg,
+        format!(
+            "Host jumpbox\n\
+               HostName 127.0.0.1\n\
+               Port {}\n\
+               User {user}\n\
+               IdentityFile {}\n\
+               IdentitiesOnly yes\n\
+               IdentityAgent none\n\
+               UserKnownHostsFile {}\n\
+               StrictHostKeyChecking yes\n\
+             \n\
+             Host via_proxycmd\n\
+               HostName 127.0.0.1\n\
+               Port {}\n\
+               User {user}\n\
+               IdentityFile {}\n\
+               IdentitiesOnly yes\n\
+               IdentityAgent none\n\
+               UserKnownHostsFile {}\n\
+               ProxyCommand nc %h %p\n\
+             \n\
+             Host via_proxyjump\n\
+               HostName 127.0.0.1\n\
+               Port {}\n\
+               User {user}\n\
+               IdentityFile {}\n\
+               IdentitiesOnly yes\n\
+               IdentityAgent none\n\
+               UserKnownHostsFile {}\n\
+               ProxyJump jumpbox\n\
+             \n\
+             Host bad_hostkey\n\
+               HostName 127.0.0.1\n\
+               Port {}\n\
+               User {user}\n\
+               IdentityFile {}\n\
+               IdentitiesOnly yes\n\
+               IdentityAgent none\n\
+               UserKnownHostsFile {}\n\
+               StrictHostKeyChecking yes\n",
+            sshd_jump.port,
+            sshd_jump.client_key.display(),
+            combined_known_hosts.display(),
+            sshd_target.port,
+            sshd_target.client_key.display(),
+            combined_known_hosts.display(),
+            sshd_target.port,
+            sshd_target.client_key.display(),
+            combined_known_hosts.display(),
+            sshd_target.port,
+            sshd_target.client_key.display(),
+            empty_known_hosts.display(),
+        ),
+    )
+    .unwrap();
+
+    let profile_path = work.path().join("profile.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Unknown host key must fail fast
+    let bad_out = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "bad_hostkey",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_out.status.success(), "strict_host_key should reject unknown host");
+
+    // 2. Missing env_passthrough must fail fast
+    let missing_env_profile = work.path().join("missing-env.toml");
+    std::fs::write(
+        &missing_env_profile,
+        r#"
+mode = "local"
+[agent]
+command = "true"
+env_passthrough = ["BB_HANDS_DEFINITELY_UNSET_VAR_12345"]
+"#,
+    )
+    .unwrap();
+    let env_out = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            missing_env_profile.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "via_proxycmd",
+        ])
+        .env_remove("BB_HANDS_DEFINITELY_UNSET_VAR_12345")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!env_out.status.success(), "missing env_passthrough should fail fast");
+
+    // 3. ProxyCommand works end-to-end
+    for target in ["via_proxycmd", "via_proxyjump"] {
+        let mut child = TokioCommand::new(hand_bin())
+            .args([
+                "left",
+                "--profile",
+                profile_path.to_str().unwrap(),
+                "--ssh-config",
+                ssh_cfg.to_str().unwrap(),
+                target,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn hand left for {target}: {e}"));
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let resp = recv_json_line(&mut stdout).await;
+        assert_eq!(resp["id"], json!(1), "handshake failed for {target}");
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "{target} exited with {status}");
+    }
+}
+
+#[tokio::test]
+async fn test_ssh_agent_profile_name_tool_filter_and_cli_overrides() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let fake_home = work.path().join("home");
+    let profiles_dir = fake_home.join(".config/bb-hands/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    std::fs::copy(&sshd.known_hosts, fake_home.join(".ssh/known_hosts")).unwrap();
+
+    let remote_cache = work.path().join("cache-agent");
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    // Start a real ssh-agent on a temporary Unix socket and load the client key
+    let agent_sock = work.path().join("ssh-agent.sock");
+    let mut ssh_agent = StdCommand::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&agent_sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ssh-agent");
+
+    for _ in 0..40 {
+        if agent_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(agent_sock.exists(), "ssh-agent socket was not created");
+
+    let add_status = StdCommand::new("ssh-add")
+        .arg(&sshd.client_key)
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run ssh-add");
+    assert!(add_status.success(), "ssh-add failed");
+
+    // Profile stored by bare name under $HOME/.config/bb-hands/profiles/agenttest.toml
+    // with strip_client_capabilities = false and subset of tools
+    std::fs::write(
+        profiles_dir.join("agenttest.toml"),
+        format!(
+            r#"
+mode = "local"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+strip_client_capabilities = false
+
+[remote_mcp]
+server_name = "limited"
+tools = ["read", "bash"]
+"#,
+            agent_script.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            "agenttest",
+            "--port",
+            &sshd.port.to_string(),
+            "--user",
+            &current_user(),
+            "--remote-cache-dir",
+            remote_cache.to_str().unwrap(),
+            "--remote-binary",
+            hand_bin().to_str().unwrap(),
+            "ssh://127.0.0.1",
+        ])
+        .env("HOME", &fake_home)
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left via ssh-agent");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Verify strip_client_capabilities = false preserves client capabilities
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true
+                }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_json_line(&mut stdout).await;
+    let caps = &init_resp["result"]["receivedParams"]["clientCapabilities"];
+    assert_eq!(caps["fs"]["readTextFile"], json!(true));
+    assert_eq!(caps["fs"]["writeTextFile"], json!(true));
+    assert_eq!(caps["terminal"], json!(true));
+
+    // 2. session/new + verify only `read` and `bash` are listed, and calling disabled `write` fails
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": "/tmp", "mcpServers": [] }
+        }),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "limited",
+                "calls": [
+                    { "name": "bash", "arguments": { "command": "echo agent_auth_ok" } },
+                    { "name": "write", "arguments": { "path": "nope.txt", "content": "x" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    let mcp_resp = recv_json_line(&mut stdout).await;
+    let tools = mcp_resp["result"]["tools"]["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["read", "bash"]);
+
+    let calls = mcp_resp["result"]["calls"].as_array().unwrap();
+    assert!(
+        calls[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("agent_auth_ok")
+    );
+    assert!(
+        calls[1].get("error").is_some(),
+        "disabled tool `write` should return JSON-RPC error, got: {}",
+        calls[1]
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+
+    let _ = ssh_agent.kill();
+    let _ = ssh_agent.wait();
+}
