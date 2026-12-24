@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncWriteExt, copy, copy_bidirectional};
@@ -291,17 +292,48 @@ pub async fn run() -> Result<()> {
                 res
             };
 
-            tokio::select! {
-                _ = to_agent => {}
-                _ = from_agent => {}
-                _ = child.wait() => {}
+            let exit_res: Result<()> = tokio::select! {
+                _ = to_agent => Ok(()),
+                res = from_agent => {
+                    if let Err(err) = res {
+                        Err(anyhow!("failed forwarding remote agent `{command}` stdout: {err}"))
+                    } else {
+                        match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                            Ok(Ok(status)) if !status.success() => {
+                                Err(anyhow!("remote agent `{command}` exited unexpectedly ({status})"))
+                            }
+                            Ok(Ok(_)) => {
+                                Err(anyhow!("remote agent `{command}` closed stdout unexpectedly"))
+                            }
+                            Ok(Err(err)) => {
+                                Err(anyhow!("failed waiting for remote agent `{command}`: {err}"))
+                            }
+                            Err(_) => {
+                                Err(anyhow!("remote agent `{command}` closed stdout unexpectedly"))
+                            }
+                        }
+                    }
+                }
+                status = child.wait() => {
+                    match status {
+                        Ok(s) if !s.success() => {
+                            Err(anyhow!("remote agent `{command}` exited unexpectedly ({s})"))
+                        }
+                        Ok(_) => {
+                            Err(anyhow!("remote agent `{command}` exited unexpectedly (status 0)"))
+                        }
+                        Err(err) => {
+                            Err(anyhow!("failed waiting for remote agent `{command}`: {err}"))
+                        }
+                    }
+                }
                 _ = async {
                     while mux.inbound.recv().await.is_some() {}
-                } => {}
-            }
+                } => Ok(()),
+            };
 
             let _ = child.kill().await;
-            Ok(())
+            exit_res
         }
     }
 }

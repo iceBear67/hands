@@ -29,6 +29,7 @@ impl<T: AsyncRead + AsyncWrite + ?Sized> AsyncReadWrite for T {}
 pub struct RightStream {
     pub io: Box<dyn AsyncReadWrite + Unpin + Send>,
     pub stderr: Box<dyn AsyncRead + Unpin + Send>,
+    pub closed: tokio::sync::oneshot::Receiver<anyhow::Error>,
 }
 
 #[async_trait]

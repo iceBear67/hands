@@ -198,6 +198,12 @@ fn rewrite_client_message(
     Ok(line.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpProxyExit {
+    ClientClosed,
+    AgentClosed,
+}
+
 pub async fn run_acp_proxy<CR, CW, AR, AW>(
     client_in: CR,
     mut client_out: CW,
@@ -206,7 +212,7 @@ pub async fn run_acp_proxy<CR, CW, AR, AW>(
     strip_client_capabilities: bool,
     attached_prompt: Option<String>,
     mode: AcpProxyMode,
-) -> Result<()>
+) -> Result<AcpProxyExit>
 where
     CR: AsyncRead + Unpin + Send,
     CW: AsyncWrite + Unpin + Send,
@@ -224,7 +230,7 @@ where
                 .context("failed reading ACP message from client")?;
             if n == 0 {
                 let _ = agent_out.shutdown().await;
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<AcpProxyExit, anyhow::Error>(AcpProxyExit::ClientClosed);
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
@@ -262,7 +268,7 @@ where
                 .context("failed reading ACP message from agent")?;
             if n == 0 {
                 let _ = client_out.flush().await;
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<AcpProxyExit, anyhow::Error>(AcpProxyExit::AgentClosed);
             }
             client_out
                 .write_all(line.as_bytes())

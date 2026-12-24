@@ -75,6 +75,7 @@ impl MuxOpener {
 pub struct MuxSession {
     pub opener: MuxOpener,
     pub inbound: mpsc::UnboundedReceiver<MuxStream>,
+    pub closed: oneshot::Receiver<Result<()>>,
 }
 
 pub fn start_mux<T>(io: T, mode: YamuxMode) -> MuxSession
@@ -87,6 +88,7 @@ where
 
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<oneshot::Sender<Result<MuxStream>>>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<MuxStream>();
+    let (closed_tx, closed_rx) = oneshot::channel::<Result<()>>();
 
     tokio::spawn(async move {
         let mut pending_opens: VecDeque<oneshot::Sender<Result<MuxStream>>> = VecDeque::new();
@@ -154,10 +156,10 @@ where
         })
         .await;
 
-        let err_msg = match driver_result {
+        let err_msg = match &driver_result {
             Ok(()) => "yamux connection closed".to_string(),
             Err(e) => {
-                tracing::debug!("yamux driver ended with error: {e:#}");
+                tracing::warn!("yamux driver ended with error: {e:#}");
                 e.to_string()
             }
         };
@@ -165,11 +167,13 @@ where
         while let Some(waiter) = pending_opens.pop_front() {
             let _ = waiter.send(Err(anyhow!("{err_msg}")));
         }
+        let _ = closed_tx.send(driver_result);
     });
 
     MuxSession {
         opener: MuxOpener { open_tx },
         inbound: inbound_rx,
+        closed: closed_rx,
     }
 }
 

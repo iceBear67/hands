@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::{HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio};
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,9 +20,10 @@ use sse_stream::SseByteStream;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
 use tokio::net::UnixListener;
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use yamux::Mode as YamuxMode;
 
-use crate::acp::{AcpProxyMode, LeftMcpRegistry, run_acp_proxy};
+use crate::acp::{AcpProxyExit, AcpProxyMode, LeftMcpRegistry, run_acp_proxy};
 use crate::backend::{ResolvedAttachment, connect_backend, ensure_right_hand};
 use crate::config::{LeftArgs, Mode, load_left_config};
 use crate::mux::{
@@ -335,6 +336,53 @@ fn format_attached_files_prompt(attachments: &[ResolvedAttachment]) -> Option<St
     Some(text)
 }
 
+async fn drain_remote_stderr(stderr_task: tokio::task::JoinHandle<()>) {
+    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
+}
+
+async fn recv_right_closed(
+    right_closed: &mut oneshot::Receiver<anyhow::Error>,
+    wait: Duration,
+) -> Option<anyhow::Error> {
+    tokio::time::timeout(wait, right_closed)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+}
+
+async fn wait_remote_disconnect(
+    mux_closed: &mut oneshot::Receiver<Result<()>>,
+    right_closed: &mut oneshot::Receiver<anyhow::Error>,
+) -> anyhow::Error {
+    tokio::select! {
+        res = &mut *right_closed => match res {
+            Ok(err) => err,
+            Err(_) => anyhow!("remote backend stream closed unexpectedly"),
+        },
+        res = &mut *mux_closed => {
+            if let Some(err) = recv_right_closed(right_closed, Duration::from_millis(500)).await {
+                return err;
+            }
+            match res {
+                Ok(Err(err)) => err.context("multiplexed connection to remote hand failed"),
+                Ok(Ok(())) => anyhow!("multiplexed connection to remote hand closed unexpectedly"),
+                Err(_) => anyhow!("multiplexed connection driver stopped unexpectedly"),
+            }
+        }
+    }
+}
+
+async fn describe_local_agent_exit(
+    command: &str,
+    child: &mut tokio::process::Child,
+) -> anyhow::Error {
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => anyhow!("local agent `{command}` exited unexpectedly ({status})"),
+        Ok(Err(err)) => anyhow!("local agent `{command}` closed stdout and wait failed: {err}"),
+        Err(_) => anyhow!("local agent `{command}` closed stdout unexpectedly"),
+    }
+}
+
 pub async fn run(args: LeftArgs) -> Result<()> {
     let cfg = load_left_config(&args)?;
 
@@ -373,10 +421,11 @@ pub async fn run(args: LeftArgs) -> Result<()> {
     let attached_prompt = format_attached_files_prompt(&resolved_attachments);
 
     let right_stream = backend.spawn_right(&remote_bin_path).await?;
+    let mut right_closed = right_stream.closed;
 
     // Forward remote right-hand stderr to local stderr with [right] prefix.
     let stderr_reader = right_stream.stderr;
-    tokio::spawn(async move {
+    let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr_reader);
         let mut line = String::new();
         loop {
@@ -393,12 +442,6 @@ pub async fn run(args: LeftArgs) -> Result<()> {
 
     let mut mux = start_mux(right_stream.io, YamuxMode::Client);
 
-    let mut ctrl_stream = mux
-        .opener
-        .open_stream(&StreamHeader::Control)
-        .await
-        .context("failed to open control stream to right hand")?;
-
     let init_req = match cfg.mode {
         Mode::Local => InitRequest::Local {
             remote_cwd: cfg.agent.cwd.clone(),
@@ -414,15 +457,37 @@ pub async fn run(args: LeftArgs) -> Result<()> {
         },
     };
 
-    write_json_line(&mut ctrl_stream, &init_req).await?;
-    let ctrl_resp: ControlResponse = read_json_line(&mut ctrl_stream)
-        .await
-        .context("failed reading control response from right hand")?;
-    let _ = ctrl_stream.shutdown().await;
+    let ctrl_resp: ControlResponse = match async {
+        let mut ctrl_stream = mux
+            .opener
+            .open_stream(&StreamHeader::Control)
+            .await
+            .context("failed to open control stream to right hand")?;
+        write_json_line(&mut ctrl_stream, &init_req).await?;
+        let resp: ControlResponse = read_json_line(&mut ctrl_stream)
+            .await
+            .context("failed reading control response from right hand")?;
+        let _ = ctrl_stream.shutdown().await;
+        Ok::<_, anyhow::Error>(resp)
+    }
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            let err =
+                match recv_right_closed(&mut right_closed, Duration::from_millis(500)).await {
+                    Some(cause) => err.context(format!("{cause:#}")),
+                    None => err,
+                };
+            drain_remote_stderr(stderr_task).await;
+            return Err(err);
+        }
+    };
 
     let init_resp = match ctrl_resp {
         ControlResponse::Ok(resp) => resp,
         ControlResponse::Error { message } => {
+            drain_remote_stderr(stderr_task).await;
             bail!("right hand initialization failed: {message}");
         }
     };
@@ -465,11 +530,22 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                 },
             );
 
+            let mut mux_closed = mux.closed;
             let res = tokio::select! {
-                r = proxy => r,
+                r = proxy => match r {
+                    Ok(AcpProxyExit::ClientClosed) => Ok(()),
+                    Ok(AcpProxyExit::AgentClosed) => {
+                        Err(describe_local_agent_exit(&cfg.agent.command, &mut child).await)
+                    }
+                    Err(err) => Err(err),
+                },
+                err = wait_remote_disconnect(&mut mux_closed, &mut right_closed) => Err(err),
                 _ = wait_for_shutdown_signal() => Ok(()),
             };
             let _ = child.kill().await;
+            if res.is_err() {
+                drain_remote_stderr(stderr_task).await;
+            }
             res
         }
         Mode::Remote => {
@@ -486,11 +562,21 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                 }
             });
 
-            let acp_stream = mux
-                .opener
-                .open_stream(&StreamHeader::Acp)
-                .await
-                .context("failed opening ACP stream to right hand")?;
+            let acp_stream = match mux.opener.open_stream(&StreamHeader::Acp).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let err = match recv_right_closed(&mut right_closed, Duration::from_millis(500))
+                        .await
+                    {
+                        Some(cause) => err.context(format!(
+                            "failed opening ACP stream to right hand ({cause:#})"
+                        )),
+                        None => err.context("failed opening ACP stream to right hand"),
+                    };
+                    drain_remote_stderr(stderr_task).await;
+                    return Err(err);
+                }
+            };
             let (acp_r, acp_w) = tokio::io::split(acp_stream);
 
             let target_cwd = cfg.agent.cwd.as_ref().map(|_| init_resp.resolved_cwd);
@@ -510,10 +596,52 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                 },
             );
 
-            tokio::select! {
-                r = proxy => r,
-                _ = wait_for_shutdown_signal() => Ok(()),
+            enum RemoteOutcome {
+                Proxy(Result<AcpProxyExit>),
+                Disconnected(anyhow::Error),
+                Shutdown,
             }
+
+            let mut mux_closed = mux.closed;
+            let outcome = tokio::select! {
+                r = proxy => RemoteOutcome::Proxy(r),
+                err = wait_remote_disconnect(&mut mux_closed, &mut right_closed) => {
+                    RemoteOutcome::Disconnected(err)
+                }
+                _ = wait_for_shutdown_signal() => RemoteOutcome::Shutdown,
+            };
+            let res = match outcome {
+                RemoteOutcome::Shutdown => Ok(()),
+                RemoteOutcome::Disconnected(err) => Err(err),
+                RemoteOutcome::Proxy(Ok(AcpProxyExit::ClientClosed)) => Ok(()),
+                RemoteOutcome::Proxy(Ok(AcpProxyExit::AgentClosed)) => {
+                    match recv_right_closed(&mut right_closed, Duration::from_millis(500)).await {
+                        Some(err) => Err(err),
+                        None => {
+                            match tokio::time::timeout(Duration::from_millis(200), &mut mux_closed)
+                                .await
+                            {
+                                Ok(Ok(Err(err))) => Err(err.context(
+                                    "remote ACP stream closed due to yamux error",
+                                )),
+                                _ => Err(anyhow!(
+                                    "remote ACP agent closed connection unexpectedly"
+                                )),
+                            }
+                        }
+                    }
+                }
+                RemoteOutcome::Proxy(Err(err)) => {
+                    match recv_right_closed(&mut right_closed, Duration::from_millis(500)).await {
+                        Some(cause) => Err(err.context(format!("{cause:#}"))),
+                        None => Err(err),
+                    }
+                }
+            };
+            if res.is_err() {
+                drain_remote_stderr(stderr_task).await;
+            }
+            res
         }
     }
 }

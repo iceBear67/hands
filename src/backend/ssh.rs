@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,6 +24,7 @@ use russh_sftp::protocol::FileAttributes;
 use ssh2_config::{HostQuery, ParseRule, SshConfig, StrictHostKeyChecking};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::backend::{
     Backend, ProbeInfo, ResolvedAttachment, RightStream, parse_probe_output, probe_shell_command,
@@ -30,11 +32,74 @@ use crate::backend::{
 };
 use crate::config::{AttachmentSpec, SshConfigSpec, expand_local_tilde, expand_path_if_present};
 
+const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_KEEPALIVE_MAX: usize = 3;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct DisconnectState {
+    tx: watch::Sender<Option<String>>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl DisconnectState {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(None);
+        Self {
+            tx,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::Relaxed);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    fn record(&self, reason: String) {
+        self.tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn current(&self) -> Option<String> {
+        self.tx.borrow().clone()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<String>> {
+        self.tx.subscribe()
+    }
+}
+
+struct AbortOnDrop {
+    handles: Vec<tokio::task::AbortHandle>,
+    disconnect: DisconnectState,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.disconnect.mark_shutting_down();
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
 struct SshClientHandler {
+    label: String,
     known_host_names: Vec<String>,
     port: u16,
     strict_host_key: bool,
     known_hosts_files: Vec<PathBuf>,
+    disconnect: DisconnectState,
 }
 
 impl client::Handler for SshClientHandler {
@@ -86,16 +151,145 @@ impl client::Handler for SshClientHandler {
             self.known_hosts_files
         )
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                let msg = info.message.trim();
+                let detail = if msg.is_empty() {
+                    format!(
+                        "SSH server `{}` disconnected ({:?})",
+                        self.label, info.reason_code
+                    )
+                } else {
+                    format!(
+                        "SSH server `{}` disconnected ({:?}): {msg}",
+                        self.label, info.reason_code
+                    )
+                };
+                if !self.disconnect.is_shutting_down() {
+                    tracing::warn!("{detail}");
+                }
+                self.disconnect.record(detail);
+                Ok(())
+            }
+            client::DisconnectReason::Error(err) => {
+                let detail = format!("SSH connection to `{}` lost: {err:#}", self.label);
+                if !self.disconnect.is_shutting_down() {
+                    tracing::warn!("{detail}");
+                }
+                self.disconnect.record(detail);
+                Err(err)
+            }
+        }
+    }
 }
 
 struct ConnectedSession {
+    label: String,
     handle: Handle<SshClientHandler>,
-    _jump_sessions: Vec<ConnectedSession>,
-    _proxy_children: Vec<Child>,
+    jump_sessions: Vec<ConnectedSession>,
+    proxy_children: Vec<(String, Child)>,
 }
 
 pub struct SshBackend {
+    session: AsyncMutex<Option<ConnectedSession>>,
+    disconnect: DisconnectState,
+    monitors: std::sync::Mutex<Option<AbortOnDrop>>,
+}
+
+fn build_russh_config(params: &ssh2_config::HostParams) -> Arc<client::Config> {
+    let keepalive_interval = params
+        .server_alive_interval
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_KEEPALIVE_INTERVAL);
+    let keepalive_max = params
+        .server_alive_count_max
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_KEEPALIVE_MAX);
+    let max_ticks = u32::try_from(keepalive_max)
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    let grace = keepalive_interval.min(Duration::from_secs(5));
+    let inactivity_timeout = keepalive_interval
+        .saturating_mul(max_ticks)
+        .saturating_add(grace);
+
+    let mut russh_cfg = client::Config::default();
+    russh_cfg.keepalive_interval = Some(keepalive_interval);
+    russh_cfg.keepalive_max = keepalive_max;
+    russh_cfg.inactivity_timeout = Some(inactivity_timeout);
+    russh_cfg.nodelay = true;
+    Arc::new(russh_cfg)
+}
+
+fn resolve_connect_timeout(params: &ssh2_config::HostParams) -> Duration {
+    params
+        .connect_timeout
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+}
+
+fn collect_session_parts(
     session: ConnectedSession,
+    handles: &mut Vec<(String, Handle<SshClientHandler>)>,
+    proxies: &mut Vec<(String, Child)>,
+) {
+    for jump in session.jump_sessions {
+        collect_session_parts(jump, handles, proxies);
+    }
+    proxies.extend(session.proxy_children);
+    handles.push((session.label, session.handle));
+}
+
+fn spawn_session_monitors(session: ConnectedSession, disconnect: DisconnectState) -> AbortOnDrop {
+    let mut handles = Vec::new();
+    let mut proxies = Vec::new();
+    collect_session_parts(session, &mut handles, &mut proxies);
+
+    let mut abort_handles = Vec::with_capacity(handles.len() + proxies.len());
+
+    for (label, handle) in handles {
+        let disc = disconnect.clone();
+        let task = tokio::spawn(async move {
+            match handle.await {
+                Ok(()) => {
+                    disc.record(format!("SSH session `{label}` closed"));
+                }
+                Err(err) => {
+                    disc.record(format!("SSH connection to `{label}` lost: {err:#}"));
+                }
+            }
+        });
+        abort_handles.push(task.abort_handle());
+    }
+
+    for (label, mut child) in proxies {
+        let disc = disconnect.clone();
+        let task = tokio::spawn(async move {
+            match child.wait().await {
+                Ok(status) => {
+                    disc.record(format!(
+                        "SSH ProxyCommand for `{label}` exited ({status})"
+                    ));
+                }
+                Err(err) => {
+                    disc.record(format!(
+                        "SSH ProxyCommand for `{label}` failed: {err}"
+                    ));
+                }
+            }
+        });
+        abort_handles.push(task.abort_handle());
+    }
+
+    AbortOnDrop {
+        handles: abort_handles,
+        disconnect,
+    }
 }
 
 fn load_ssh_config(custom_path: Option<&Path>) -> Result<SshConfig> {
@@ -193,6 +387,7 @@ fn parse_jump_entry(entry: &str) -> SshConfigSpec {
 fn connect_recursive<'a>(
     spec: &'a SshConfigSpec,
     ssh_config: &'a SshConfig,
+    disconnect: DisconnectState,
     depth: usize,
 ) -> Pin<Box<dyn std::future::Future<Output = Result<ConnectedSession>> + Send + 'a>> {
     Box::pin(async move {
@@ -216,6 +411,7 @@ fn connect_recursive<'a>(
             .clone()
             .or(params.user.clone())
             .unwrap_or_else(current_username);
+        let label = format!("{hostname}:{port}");
 
         let strict_host_key = if !spec.strict_host_key {
             false
@@ -250,22 +446,16 @@ fn connect_recursive<'a>(
         }
 
         let handler = SshClientHandler {
+            label: label.clone(),
             known_host_names,
             port,
             strict_host_key,
             known_hosts_files,
+            disconnect: disconnect.clone(),
         };
 
-        let mut russh_cfg = client::Config::default();
-        russh_cfg.keepalive_interval = Some(
-            params
-                .server_alive_interval
-                .unwrap_or_else(|| Duration::from_secs(15)),
-        );
-        russh_cfg.keepalive_max = params.server_alive_count_max.unwrap_or(3);
-        russh_cfg.nodelay = true;
-        russh_cfg.inactivity_timeout = None;
-        let russh_cfg = Arc::new(russh_cfg);
+        let russh_cfg = build_russh_config(&params);
+        let connect_timeout = resolve_connect_timeout(&params);
 
         let mut jump_sessions = Vec::new();
         let mut proxy_children = Vec::new();
@@ -282,7 +472,7 @@ fn connect_recursive<'a>(
             .filter(|s| !s.is_empty() && s != "none")
             .collect();
 
-        let mut handle = if let Some(cmd_template) = proxy_cmd {
+        let handle = if let Some(cmd_template) = proxy_cmd {
             let expanded = expand_proxy_command(cmd_template, &hostname, port, &user);
             let mut child = Command::new("sh")
                 .arg("-c")
@@ -302,12 +492,29 @@ fn connect_recursive<'a>(
                 .stdout
                 .take()
                 .ok_or_else(|| anyhow!("failed to open ProxyCommand stdout"))?;
-            proxy_children.push(child);
+            proxy_children.push((label.clone(), child));
 
             let stream = tokio::io::join(stdout, stdin);
-            client::connect_stream(russh_cfg, stream, handler)
-                .await
-                .with_context(|| format!("SSH handshake failed over ProxyCommand `{expanded}`"))?
+            tokio::time::timeout(connect_timeout, async {
+                let mut h = client::connect_stream(russh_cfg, stream, handler)
+                    .await
+                    .with_context(|| {
+                        format!("SSH handshake failed over ProxyCommand `{expanded}`")
+                    })?;
+                authenticate_handle(&mut h, &user, spec, &params)
+                    .await
+                    .with_context(|| {
+                        format!("SSH authentication failed for {user}@{hostname}:{port}")
+                    })?;
+                Ok::<_, anyhow::Error>(h)
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "SSH connection to {hostname}:{port} over ProxyCommand `{expanded}` timed out after {}s",
+                    connect_timeout.as_secs()
+                )
+            })??
         } else if !proxy_jumps.is_empty() {
             let mut current_jump: Option<ConnectedSession> = None;
             for jump_entry in &proxy_jumps {
@@ -320,66 +527,125 @@ fn connect_recursive<'a>(
                         .clone()
                         .unwrap_or_else(|| jump_spec.target.clone());
                     let j_port = jump_spec.port.or(j_params.port).unwrap_or(22);
-                    let ch = prev
-                        .handle
-                        .channel_open_direct_tcpip(&j_host, j_port as u32, "127.0.0.1", 0)
-                        .await
-                        .with_context(|| {
-                            format!("failed opening ProxyJump forward to {j_host}:{j_port}")
-                        })?;
+                    let j_label = format!("{j_host}:{j_port}");
+                    let j_cfg = build_russh_config(&j_params);
+                    let j_timeout = resolve_connect_timeout(&j_params);
                     let jump_user = jump_spec
                         .user
                         .clone()
                         .or(j_params.user.clone())
                         .unwrap_or_else(current_username);
                     let j_handler = SshClientHandler {
+                        label: j_label.clone(),
                         known_host_names: vec![j_host.clone(), jump_spec.target.clone()],
                         port: j_port,
                         strict_host_key,
                         known_hosts_files: dirs::home_dir()
                             .map(|h| vec![h.join(".ssh").join("known_hosts")])
                             .unwrap_or_default(),
+                        disconnect: disconnect.clone(),
                     };
-                    let mut j_handle =
-                        client::connect_stream(russh_cfg.clone(), ch.into_stream(), j_handler)
-                            .await?;
-                    authenticate_handle(&mut j_handle, &jump_user, &jump_spec, &j_params).await?;
+                    let j_handle = tokio::time::timeout(j_timeout, async {
+                        let ch = prev
+                            .handle
+                            .channel_open_direct_tcpip(&j_host, j_port as u32, "127.0.0.1", 0)
+                            .await
+                            .with_context(|| {
+                                format!("failed opening ProxyJump forward to {j_host}:{j_port}")
+                            })?;
+                        let mut h = client::connect_stream(j_cfg, ch.into_stream(), j_handler)
+                            .await
+                            .with_context(|| {
+                                format!("SSH handshake failed via ProxyJump to {j_host}:{j_port}")
+                            })?;
+                        authenticate_handle(&mut h, &jump_user, &jump_spec, &j_params)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "SSH authentication failed for ProxyJump {jump_user}@{j_host}:{j_port}"
+                                )
+                            })?;
+                        Ok::<_, anyhow::Error>(h)
+                    })
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "SSH ProxyJump connection to {j_host}:{j_port} timed out after {}s",
+                            j_timeout.as_secs()
+                        )
+                    })??;
                     jump_sessions.push(prev);
                     current_jump = Some(ConnectedSession {
+                        label: j_label,
                         handle: j_handle,
-                        _jump_sessions: Vec::new(),
-                        _proxy_children: Vec::new(),
+                        jump_sessions: Vec::new(),
+                        proxy_children: Vec::new(),
                     });
                 } else {
-                    current_jump = Some(connect_recursive(&jump_spec, ssh_config, depth + 1).await?);
+                    current_jump = Some(
+                        connect_recursive(&jump_spec, ssh_config, disconnect.clone(), depth + 1)
+                            .await?,
+                    );
                 }
             }
             let last_jump = current_jump.expect("proxy_jumps is non-empty");
-            let ch = last_jump
-                .handle
-                .channel_open_direct_tcpip(&hostname, port as u32, "127.0.0.1", 0)
-                .await
-                .with_context(|| {
-                    format!("failed opening direct-tcpip via ProxyJump to {hostname}:{port}")
-                })?;
+            let h = tokio::time::timeout(connect_timeout, async {
+                let ch = last_jump
+                    .handle
+                    .channel_open_direct_tcpip(&hostname, port as u32, "127.0.0.1", 0)
+                    .await
+                    .with_context(|| {
+                        format!("failed opening direct-tcpip via ProxyJump to {hostname}:{port}")
+                    })?;
+                let mut h = client::connect_stream(russh_cfg, ch.into_stream(), handler)
+                    .await
+                    .with_context(|| {
+                        format!("SSH handshake failed via ProxyJump to {hostname}:{port}")
+                    })?;
+                authenticate_handle(&mut h, &user, spec, &params)
+                    .await
+                    .with_context(|| {
+                        format!("SSH authentication failed for {user}@{hostname}:{port}")
+                    })?;
+                Ok::<_, anyhow::Error>(h)
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "SSH connection via ProxyJump to {hostname}:{port} timed out after {}s",
+                    connect_timeout.as_secs()
+                )
+            })??;
             jump_sessions.push(last_jump);
-            client::connect_stream(russh_cfg, ch.into_stream(), handler)
-                .await
-                .with_context(|| format!("SSH handshake failed via ProxyJump to {hostname}:{port}"))?
+            h
         } else {
-            client::connect(russh_cfg, (hostname.as_str(), port), handler)
-                .await
-                .with_context(|| format!("failed to connect to SSH server {hostname}:{port}"))?
+            tokio::time::timeout(connect_timeout, async {
+                let mut h = client::connect(russh_cfg, (hostname.as_str(), port), handler)
+                    .await
+                    .with_context(|| {
+                        format!("failed to connect to SSH server {hostname}:{port}")
+                    })?;
+                authenticate_handle(&mut h, &user, spec, &params)
+                    .await
+                    .with_context(|| {
+                        format!("SSH authentication failed for {user}@{hostname}:{port}")
+                    })?;
+                Ok::<_, anyhow::Error>(h)
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "SSH connection to {hostname}:{port} timed out after {}s",
+                    connect_timeout.as_secs()
+                )
+            })??
         };
 
-        authenticate_handle(&mut handle, &user, spec, &params)
-            .await
-            .with_context(|| format!("SSH authentication failed for {user}@{hostname}:{port}"))?;
-
         Ok(ConnectedSession {
+            label,
             handle,
-            _jump_sessions: jump_sessions,
-            _proxy_children: proxy_children,
+            jump_sessions,
+            proxy_children,
         })
     })
 }
@@ -651,30 +917,62 @@ fn sftp_upload_dir<'a>(
 impl SshBackend {
     pub async fn connect(spec: &SshConfigSpec) -> Result<Self> {
         let ssh_config = load_ssh_config(spec.ssh_config.as_deref())?;
-        let session = connect_recursive(spec, &ssh_config, 0).await?;
-        Ok(Self { session })
+        let disconnect = DisconnectState::new();
+        let session = connect_recursive(spec, &ssh_config, disconnect.clone(), 0).await?;
+        Ok(Self {
+            session: AsyncMutex::new(Some(session)),
+            disconnect,
+            monitors: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn enrich_error(&self, err: anyhow::Error, context: impl Into<String>) -> anyhow::Error {
+        let context = context.into();
+        match self.disconnect.current() {
+            Some(reason) => err.context(format!("{context} ({reason})")),
+            None => err.context(context),
+        }
+    }
+
+    async fn open_session_channel(
+        &self,
+        purpose: &str,
+    ) -> Result<russh::Channel<russh::client::Msg>> {
+        let guard = self.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("SSH session is no longer available for {purpose}"))?;
+        session
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    format!("failed to open SSH session channel for {purpose}"),
+                )
+            })
     }
 }
 
 #[async_trait]
 impl Backend for SshBackend {
     async fn probe(&self, cache_dir: &str, hash: &str) -> Result<ProbeInfo> {
-        let mut channel = self
-            .session
-            .handle
-            .channel_open_session()
-            .await
-            .context("failed to open SSH session channel for probe")?;
+        let mut channel = self.open_session_channel("probe").await?;
 
         let cmd = probe_shell_command(cache_dir, hash);
-        channel
-            .exec(true, cmd)
-            .await
-            .context("failed to execute probe command over SSH")?;
+        channel.exec(true, cmd).await.map_err(|e| {
+            self.enrich_error(
+                anyhow::Error::from(e),
+                "failed to execute probe command over SSH",
+            )
+        })?;
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_status: Option<u32> = None;
+        let mut exit_signal: Option<String> = None;
+        let mut saw_close = false;
 
         while let Some(msg) = channel.wait().await {
             match msg {
@@ -683,9 +981,36 @@ impl Backend for SshBackend {
                     stderr.extend_from_slice(&data);
                 }
                 ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
-                ChannelMsg::Close => break,
+                ChannelMsg::ExitSignal {
+                    signal_name,
+                    error_message,
+                    ..
+                } => {
+                    exit_signal = Some(if error_message.trim().is_empty() {
+                        format!("{signal_name:?}")
+                    } else {
+                        format!("{signal_name:?} ({})", error_message.trim())
+                    });
+                }
+                ChannelMsg::Close => {
+                    saw_close = true;
+                    break;
+                }
                 _ => {}
             }
+        }
+
+        if !saw_close {
+            if let Some(reason) = self.disconnect.current() {
+                bail!("SSH connection lost during remote probe: {reason}");
+            }
+            if stdout.is_empty() {
+                bail!("SSH channel closed unexpectedly during remote probe");
+            }
+        }
+
+        if let Some(sig) = exit_signal {
+            bail!("remote probe terminated by signal {sig}");
         }
 
         if let Some(code) = exit_status {
@@ -703,20 +1028,25 @@ impl Backend for SshBackend {
     }
 
     async fn provision(&self, local_bin: &Path, remote_bin_path: &str) -> Result<()> {
-        let channel = self
-            .session
-            .handle
-            .channel_open_session()
-            .await
-            .context("failed to open SSH session channel for SFTP provision")?;
+        let channel = self.open_session_channel("SFTP provision").await?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .context("failed to request remote SFTP subsystem")?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    "failed to request remote SFTP subsystem",
+                )
+            })?;
 
         let sftp = SftpSession::new(channel.into_stream())
             .await
-            .context("failed to initialize SFTP session")?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    "failed to initialize SFTP session",
+                )
+            })?;
 
         let tmp_remote = format!("{remote_bin_path}.tmp.{}", std::process::id());
         let mut local_file = tokio::fs::File::open(local_bin)
@@ -725,7 +1055,12 @@ impl Backend for SshBackend {
         let mut remote_file = sftp
             .create(&tmp_remote)
             .await
-            .with_context(|| format!("failed to create remote temp file `{tmp_remote}`"))?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    format!("failed to create remote temp file `{tmp_remote}`"),
+                )
+            })?;
 
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -733,16 +1068,36 @@ impl Backend for SshBackend {
             if n == 0 {
                 break;
             }
-            remote_file.write_all(&buf[..n]).await?;
+            remote_file.write_all(&buf[..n]).await.map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    format!("failed writing remote temp file `{tmp_remote}`"),
+                )
+            })?;
         }
-        remote_file.flush().await?;
-        remote_file.close().await?;
+        remote_file.flush().await.map_err(|e| {
+            self.enrich_error(
+                anyhow::Error::from(e),
+                format!("failed flushing remote temp file `{tmp_remote}`"),
+            )
+        })?;
+        remote_file.close().await.map_err(|e| {
+            self.enrich_error(
+                anyhow::Error::from(e),
+                format!("failed closing remote temp file `{tmp_remote}`"),
+            )
+        })?;
 
         let mut attrs = FileAttributes::empty();
         attrs.permissions = Some(0o755);
         sftp.set_metadata(&tmp_remote, attrs)
             .await
-            .with_context(|| format!("failed to chmod 0755 `{tmp_remote}`"))?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    format!("failed to chmod 0755 `{tmp_remote}`"),
+                )
+            })?;
 
         let renamed = match sftp.posix_rename(&tmp_remote, remote_bin_path).await {
             Ok(true) => Ok(()),
@@ -758,9 +1113,10 @@ impl Backend for SshBackend {
                 let _ = sftp.remove_file(&tmp_remote).await;
             } else {
                 let _ = sftp.remove_file(&tmp_remote).await;
-                return Err(rename_err).with_context(|| {
-                    format!("failed to move `{tmp_remote}` into place at `{remote_bin_path}`")
-                });
+                return Err(self.enrich_error(
+                    rename_err,
+                    format!("failed to move `{tmp_remote}` into place at `{remote_bin_path}`"),
+                ));
             }
         }
 
@@ -778,106 +1134,205 @@ impl Backend for SshBackend {
         }
 
         let channel = self
-            .session
-            .handle
-            .channel_open_session()
-            .await
-            .context("failed to open SSH session channel for SFTP attachment upload")?;
+            .open_session_channel("SFTP attachment upload")
+            .await?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .context("failed to request remote SFTP subsystem for attachments")?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    "failed to request remote SFTP subsystem for attachments",
+                )
+            })?;
 
         let sftp = SftpSession::new(channel.into_stream())
             .await
-            .context("failed to initialize SFTP session for attachments")?;
+            .map_err(|e| {
+                self.enrich_error(
+                    anyhow::Error::from(e),
+                    "failed to initialize SFTP session for attachments",
+                )
+            })?;
 
-        sftp.create_dir(remote_dir)
-            .await
-            .with_context(|| format!("failed to create remote attach root `{remote_dir}`"))?;
-        let mut root_attrs = FileAttributes::empty();
-        root_attrs.permissions = Some(0o700);
-        sftp.set_metadata(remote_dir, root_attrs)
-            .await
-            .with_context(|| format!("failed to chmod 0700 `{remote_dir}`"))?;
+        let upload_res: Result<Vec<ResolvedAttachment>> = async {
+            sftp.create_dir(remote_dir)
+                .await
+                .with_context(|| format!("failed to create remote attach root `{remote_dir}`"))?;
+            let mut root_attrs = FileAttributes::empty();
+            root_attrs.permissions = Some(0o700);
+            sftp.set_metadata(remote_dir, root_attrs)
+                .await
+                .with_context(|| format!("failed to chmod 0700 `{remote_dir}`"))?;
 
-        let mut name_counts: HashMap<&str, usize> = HashMap::new();
-        for att in attachments {
-            *name_counts.entry(att.file_name.as_str()).or_insert(0) += 1;
-        }
-
-        let mut resolved = Vec::with_capacity(attachments.len());
-        let mut ancestors = HashSet::new();
-
-        for (idx, att) in attachments.iter().enumerate() {
-            let dest = if name_counts[att.file_name.as_str()] > 1 {
-                let parent = format!("{remote_dir}/{}", idx + 1);
-                sftp.create_dir(&parent)
-                    .await
-                    .with_context(|| format!("failed to create remote attach subdir `{parent}`"))?;
-                let mut sub_attrs = FileAttributes::empty();
-                sub_attrs.permissions = Some(0o700);
-                sftp.set_metadata(&parent, sub_attrs)
-                    .await
-                    .with_context(|| format!("failed to chmod 0700 `{parent}`"))?;
-                format!("{parent}/{}", att.file_name)
-            } else {
-                format!("{remote_dir}/{}", att.file_name)
-            };
-
-            if att.is_dir {
-                sftp_upload_dir(&sftp, &att.local_path, &dest, &mut ancestors).await?;
-            } else {
-                sftp_upload_file(&sftp, &att.local_path, &dest).await?;
+            let mut name_counts: HashMap<&str, usize> = HashMap::new();
+            for att in attachments {
+                *name_counts.entry(att.file_name.as_str()).or_insert(0) += 1;
             }
 
-            resolved.push(ResolvedAttachment {
-                path: dest,
-                is_dir: att.is_dir,
-            });
+            let mut resolved = Vec::with_capacity(attachments.len());
+            let mut ancestors = HashSet::new();
+
+            for (idx, att) in attachments.iter().enumerate() {
+                let dest = if name_counts[att.file_name.as_str()] > 1 {
+                    let parent = format!("{remote_dir}/{}", idx + 1);
+                    sftp.create_dir(&parent).await.with_context(|| {
+                        format!("failed to create remote attach subdir `{parent}`")
+                    })?;
+                    let mut sub_attrs = FileAttributes::empty();
+                    sub_attrs.permissions = Some(0o700);
+                    sftp.set_metadata(&parent, sub_attrs)
+                        .await
+                        .with_context(|| format!("failed to chmod 0700 `{parent}`"))?;
+                    format!("{parent}/{}", att.file_name)
+                } else {
+                    format!("{remote_dir}/{}", att.file_name)
+                };
+
+                if att.is_dir {
+                    sftp_upload_dir(&sftp, &att.local_path, &dest, &mut ancestors).await?;
+                } else {
+                    sftp_upload_file(&sftp, &att.local_path, &dest).await?;
+                }
+
+                resolved.push(ResolvedAttachment {
+                    path: dest,
+                    is_dir: att.is_dir,
+                });
+            }
+
+            Ok(resolved)
         }
+        .await;
 
         let _ = sftp.close().await;
-        Ok(resolved)
+        upload_res.map_err(|e| self.enrich_error(e, "SFTP attachment upload failed"))
     }
 
     async fn spawn_right(&self, remote_bin_path: &str) -> Result<RightStream> {
-        let channel = self
-            .session
-            .handle
-            .channel_open_session()
-            .await
-            .context("failed to open SSH session channel for hand right")?;
+        let channel = self.open_session_channel("hand right").await?;
 
         let cmd = format!("{} right", shell_quote(remote_bin_path));
-        channel
-            .exec(true, cmd)
-            .await
-            .context("failed to start remote `hand right` process")?;
+        channel.exec(true, cmd).await.map_err(|e| {
+            self.enrich_error(
+                anyhow::Error::from(e),
+                "failed to start remote `hand right` process",
+            )
+        })?;
+
+        if let Some(session) = self.session.lock().await.take() {
+            let guard = spawn_session_monitors(session, self.disconnect.clone());
+            *self.monitors.lock().expect("monitors lock poisoned") = Some(guard);
+        }
 
         let (mut read_half, write_half) = channel.split();
 
         let (mut stdout_tx, stdout_rx) = tokio::io::duplex(256 * 1024);
         let (mut stderr_tx, stderr_rx) = tokio::io::duplex(64 * 1024);
         let (stdin_tx, mut stdin_rx) = tokio::io::duplex(256 * 1024);
+        let (closed_tx, closed_rx) = oneshot::channel::<anyhow::Error>();
+        let (write_err_tx, mut write_err_rx) = oneshot::channel::<String>();
+        let disconnect = self.disconnect.clone();
 
         tokio::spawn(async move {
-            while let Some(msg) = read_half.wait().await {
+            let mut stdout_closed = false;
+            let mut saw_close = false;
+            let mut exit_status: Option<u32> = None;
+            let mut exit_signal: Option<String> = None;
+
+            loop {
+                let next_msg = if stdout_closed {
+                    match tokio::time::timeout(Duration::from_secs(2), read_half.wait()).await {
+                        Ok(msg) => msg,
+                        Err(_) => break,
+                    }
+                } else {
+                    read_half.wait().await
+                };
+
+                let Some(msg) = next_msg else {
+                    break;
+                };
+
                 match msg {
                     ChannelMsg::Data { data } => {
-                        if stdout_tx.write_all(&data).await.is_err() {
-                            break;
+                        if !stdout_closed && stdout_tx.write_all(&data).await.is_err() {
+                            stdout_closed = true;
+                            let _ = stdout_tx.shutdown().await;
                         }
                     }
                     ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
                         let _ = stderr_tx.write_all(&data).await;
                     }
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    ChannelMsg::ExitStatus { exit_status: code } => {
+                        exit_status = Some(code);
+                    }
+                    ChannelMsg::ExitSignal {
+                        signal_name,
+                        error_message,
+                        ..
+                    } => {
+                        exit_signal = Some(if error_message.trim().is_empty() {
+                            format!("{signal_name:?}")
+                        } else {
+                            format!("{signal_name:?} ({})", error_message.trim())
+                        });
+                    }
+                    ChannelMsg::Eof => {
+                        if !stdout_closed {
+                            stdout_closed = true;
+                            let _ = stdout_tx.shutdown().await;
+                        }
+                    }
+                    ChannelMsg::Close => {
+                        saw_close = true;
+                        break;
+                    }
                     _ => {}
                 }
             }
-            let _ = stdout_tx.shutdown().await;
+
+            if !stdout_closed {
+                let _ = stdout_tx.shutdown().await;
+            }
             let _ = stderr_tx.shutdown().await;
+
+            let mut disc_rx = disconnect.subscribe();
+            let ssh_reason = if let Some(reason) = disconnect.current() {
+                Some(reason)
+            } else if !saw_close {
+                let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                    while disc_rx.borrow_and_update().is_none() {
+                        if disc_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                disconnect.current()
+            } else {
+                None
+            };
+
+            let close_err = if let Some(reason) = ssh_reason {
+                anyhow!("{reason}")
+            } else if let Ok(write_err) = write_err_rx.try_recv() {
+                anyhow!("SSH channel write failed: {write_err}")
+            } else if let Some(sig) = exit_signal {
+                anyhow!("remote `hand right` terminated by signal {sig}")
+            } else if let Some(code) = exit_status {
+                if code != 0 {
+                    anyhow!("remote `hand right` exited with status {code}")
+                } else {
+                    anyhow!("remote `hand right` exited unexpectedly (status 0)")
+                }
+            } else if !saw_close {
+                anyhow!("SSH session channel closed unexpectedly")
+            } else {
+                anyhow!("remote `hand right` channel closed unexpectedly")
+            };
+
+            let _ = closed_tx.send(close_err);
         });
 
         tokio::spawn(async move {
@@ -889,11 +1344,11 @@ impl Backend for SshBackend {
                         break;
                     }
                     Ok(n) => {
-                        if write_half
-                            .data_bytes(buf[..n].to_vec())
-                            .await
-                            .is_err()
-                        {
+                        if let Err(err) = write_half.data_bytes(buf[..n].to_vec()).await {
+                            tracing::warn!(
+                                "SSH channel write to remote `hand right` failed: {err}"
+                            );
+                            let _ = write_err_tx.send(err.to_string());
                             break;
                         }
                     }
@@ -906,6 +1361,7 @@ impl Backend for SshBackend {
         Ok(RightStream {
             io: Box::new(io),
             stderr: Box::new(stderr_rx),
+            closed: closed_rx,
         })
     }
 }

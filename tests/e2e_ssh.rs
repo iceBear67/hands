@@ -28,7 +28,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 
 fn hand_bin() -> PathBuf {
@@ -1832,5 +1832,590 @@ command = "true"
     assert!(
         stderr.contains("does-not-exist.txt"),
         "expected stderr to mention missing path, got: {stderr}"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyAction {
+    Forward,
+    Blackhole,
+    Drop,
+}
+
+struct ControllableTcpProxy {
+    port: u16,
+    state_tx: tokio::sync::watch::Sender<ProxyAction>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControllableTcpProxy {
+    async fn start(upstream_port: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp proxy");
+        let port = listener.local_addr().unwrap().port();
+        let (state_tx, state_rx) = tokio::sync::watch::channel(ProxyAction::Forward);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    break;
+                };
+                let rx = state_rx.clone();
+                tokio::spawn(async move {
+                    if *rx.borrow() == ProxyAction::Drop {
+                        return;
+                    }
+                    let Ok(upstream) = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port))
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = upstream.set_nodelay(true);
+
+                    let (c_r, c_w) = client.into_split();
+                    let (u_r, u_w) = upstream.into_split();
+
+                    async fn relay(
+                        mut reader: tokio::net::tcp::OwnedReadHalf,
+                        mut writer: tokio::net::tcp::OwnedWriteHalf,
+                        mut state: tokio::sync::watch::Receiver<ProxyAction>,
+                    ) {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        loop {
+                            let action = *state.borrow_and_update();
+                            match action {
+                                ProxyAction::Drop => break,
+                                ProxyAction::Blackhole => {
+                                    if state.changed().await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                ProxyAction::Forward => {}
+                            }
+
+                            let read_n = tokio::select! {
+                                r = reader.read(&mut buf) => match r {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                },
+                                changed = state.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+
+                            loop {
+                                let current = *state.borrow_and_update();
+                                match current {
+                                    ProxyAction::Drop => return,
+                                    ProxyAction::Blackhole => {
+                                        if state.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ProxyAction::Forward => break,
+                                }
+                            }
+
+                            let write_res = tokio::select! {
+                                w = writer.write_all(&buf[..read_n]) => w,
+                                changed = state.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    if *state.borrow_and_update() == ProxyAction::Drop {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            };
+                            if write_res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    let rx1 = rx.clone();
+                    let rx2 = rx.clone();
+                    let mut rx3 = rx;
+                    tokio::select! {
+                        _ = relay(c_r, u_w, rx1) => {}
+                        _ = relay(u_r, c_w, rx2) => {}
+                        _ = async {
+                            loop {
+                                if *rx3.borrow_and_update() == ProxyAction::Drop {
+                                    break;
+                                }
+                                if rx3.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                });
+            }
+        });
+
+        Self {
+            port,
+            state_tx,
+            task,
+        }
+    }
+
+    fn set_action(&self, action: ProxyAction) {
+        let _ = self.state_tx.send(action);
+    }
+}
+
+impl Drop for ControllableTcpProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn write_proxy_ssh_config(
+    sshd: &TestSshd,
+    work_dir: &Path,
+    proxy_port: u16,
+    extra_directives: &str,
+) -> PathBuf {
+    let host_pub = std::fs::read_to_string(sshd._dir.path().join("host_ed25519.pub"))
+        .expect("read host pub");
+    let known_hosts = work_dir.join(format!("known_hosts_proxy_{proxy_port}"));
+    std::fs::write(&known_hosts, format!("[127.0.0.1]:{proxy_port} {host_pub}"))
+        .expect("write proxy known_hosts");
+
+    let ssh_cfg = work_dir.join(format!("ssh_config_proxy_{proxy_port}"));
+    let user = current_user();
+    let content = format!(
+        "Host flakybox\n\
+           HostName 127.0.0.1\n\
+           Port {proxy_port}\n\
+           User {user}\n\
+           IdentityFile {}\n\
+           IdentitiesOnly yes\n\
+           IdentityAgent none\n\
+           UserKnownHostsFile {}\n\
+           StrictHostKeyChecking yes\n\
+           {extra_directives}\n",
+        sshd.client_key.display(),
+        known_hosts.display(),
+    );
+    std::fs::write(&ssh_cfg, content).expect("write proxy ssh_config");
+    ssh_cfg
+}
+
+#[tokio::test]
+async fn test_local_mode_flaky_stall_survives_and_blackhole_exits_nonzero() {
+    let sshd = TestSshd::start().await;
+    let proxy = ControllableTcpProxy::start(sshd.port).await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = write_proxy_ssh_config(
+        &sshd,
+        work.path(),
+        proxy.port,
+        "ServerAliveInterval 1\nServerAliveCountMax 2",
+    );
+
+    let profile_path = work.path().join("local-flaky.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "remote_tools"
+shell = ["/bin/sh", "-c"]
+tools = ["bash"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            remote_workspace.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "flakybox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hand left (local flaky)");
+
+    let left_pid = child.id().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp", "mcpServers": []}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    // 1. Transient flaky blackhole shorter than keepalive budget -> session must survive
+    proxy.set_action(ProxyAction::Blackhole);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    proxy.set_action(ProxyAction::Forward);
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote_tools",
+                "calls": [{ "name": "bash", "arguments": { "command": "echo survived_jitter" } }]
+            }
+        }),
+    )
+    .await;
+    let mcp_resp = recv_json_line(&mut stdout).await;
+    assert!(
+        mcp_resp["result"]["calls"][0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("survived_jitter"),
+        "expected session to survive brief jitter, got: {mcp_resp}"
+    );
+
+    // 2. Permanent blackhole while client stdin stays open -> left hand must detect and exit non-zero
+    proxy.set_action(ProxyAction::Blackhole);
+    let status = tokio::time::timeout(Duration::from_secs(12), child.wait())
+        .await
+        .expect("local mode hand left hung after SSH blackhole")
+        .expect("wait hand left");
+
+    let mut stderr_buf = Vec::new();
+    let _ = stderr.read_to_end(&mut stderr_buf).await;
+    let stderr_text = String::from_utf8_lossy(&stderr_buf);
+
+    assert!(
+        !status.success(),
+        "local mode hand left must exit non-zero on SSH blackhole; stderr={stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("SSH") && stderr_text.to_ascii_lowercase().contains("timeout"),
+        "expected SSH timeout reason on stderr, got: {stderr_text}"
+    );
+    assert!(
+        !PathBuf::from(format!("/tmp/hand-left-{left_pid}.sock")).exists(),
+        "left UDS socket was not cleaned up after SSH disconnect"
+    );
+
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn test_remote_mode_abrupt_drop_and_blackhole_exit_nonzero_with_reason() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("remote_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    for (label, action, expected_substr) in [
+        ("abrupt_drop", ProxyAction::Drop, "ssh"),
+        ("blackhole", ProxyAction::Blackhole, "timeout"),
+    ] {
+        let proxy = ControllableTcpProxy::start(sshd.port).await;
+        let ssh_cfg = write_proxy_ssh_config(
+            &sshd,
+            work.path(),
+            proxy.port,
+            "ServerAliveInterval 1\nServerAliveCountMax 2",
+        );
+
+        let profile_path = work.path().join(format!("remote-{label}.toml"));
+        std::fs::write(
+            &profile_path,
+            format!(
+                r#"
+mode = "remote"
+
+[provision]
+remote_cache_dir = "{}"
+
+[backend]
+type = "ssh"
+target = "flakybox"
+ssh_config = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+"#,
+                remote_cache.display(),
+                ssh_cfg.display(),
+                agent_script.display(),
+                remote_workspace.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut child = TokioCommand::new(hand_bin())
+            .args(["left", "--profile", profile_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn hand left ({label}): {e}"));
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let resp = recv_json_line(&mut stdout).await;
+        assert_eq!(resp["id"], json!(1));
+
+        // Trigger network failure while client stdin remains open
+        proxy.set_action(action);
+
+        let status = tokio::time::timeout(Duration::from_secs(12), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("remote mode hand left hung on {label}"))
+            .expect("wait hand left");
+
+        let mut stderr_buf = Vec::new();
+        let _ = stderr.read_to_end(&mut stderr_buf).await;
+        let stderr_text = String::from_utf8_lossy(&stderr_buf);
+
+        assert!(
+            !status.success(),
+            "remote mode hand left must exit non-zero on {label}; stderr={stderr_text}"
+        );
+        assert!(
+            stderr_text.to_ascii_lowercase().contains(expected_substr),
+            "expected stderr for {label} to contain `{expected_substr}`, got: {stderr_text}"
+        );
+
+        drop(stdin);
+    }
+}
+
+#[tokio::test]
+async fn test_remote_mode_agent_crash_exits_nonzero_with_status() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let crashing_agent = work.path().join("crash_agent.py");
+    std::fs::write(
+        &crashing_agent,
+        r#"
+import json
+import sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "test/crash":
+        sys.stderr.write("remote agent fatal boom\n")
+        sys.stderr.flush()
+        sys.exit(42)
+"#,
+    )
+    .unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("remote-crash.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "remote"
+
+[provision]
+remote_cache_dir = "{}"
+
+[backend]
+type = "ssh"
+target = "testbox"
+ssh_config = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+"#,
+                remote_cache.display(),
+                ssh_cfg.display(),
+                crashing_agent.display(),
+                remote_workspace.display(),
+            ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args(["left", "--profile", profile_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hand left (remote crash)");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let resp = recv_json_line(&mut stdout).await;
+    assert_eq!(resp["result"]["ok"], json!(true));
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "test/crash", "params": {}}),
+    )
+    .await;
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left hung after remote agent crash")
+        .expect("wait hand left");
+
+    let mut stderr_buf = Vec::new();
+    let _ = stderr.read_to_end(&mut stderr_buf).await;
+    let stderr_text = String::from_utf8_lossy(&stderr_buf);
+
+    assert!(
+        !status.success(),
+        "hand left must exit non-zero when remote agent crashes; stderr={stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("42") || stderr_text.contains("remote agent fatal boom"),
+        "expected remote agent crash details on stderr, got: {stderr_text}"
+    );
+
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn test_ssh_connect_timeout_on_blackhole_server() {
+    // Real TCP listener that accepts connections and never sends an SSH banner
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blackhole listener");
+    let blackhole_port = listener.local_addr().unwrap().port();
+    let hold_task = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let work = TempDir::new().unwrap();
+    let ssh_cfg = work.path().join("ssh_config_blackhole");
+    std::fs::write(
+        &ssh_cfg,
+        format!(
+            "Host hungbox\n\
+               HostName 127.0.0.1\n\
+               Port {blackhole_port}\n\
+               User {}\n\
+               StrictHostKeyChecking no\n\
+               IdentityAgent none\n\
+               ConnectTimeout 2\n",
+            current_user()
+        ),
+    )
+    .unwrap();
+
+    let profile_path = work.path().join("profile.toml");
+    std::fs::write(
+        &profile_path,
+        r#"
+mode = "local"
+[agent]
+command = "true"
+"#,
+    )
+    .unwrap();
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        TokioCommand::new(hand_bin())
+            .args([
+                "left",
+                "--profile",
+                profile_path.to_str().unwrap(),
+                "--ssh-config",
+                ssh_cfg.to_str().unwrap(),
+                "hungbox",
+            ])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("hand left hung instead of honoring ConnectTimeout")
+    .expect("run hand left");
+
+    hold_task.abort();
+
+    assert!(!out.status.success(), "blackhole connect must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("timed out"),
+        "expected ConnectTimeout error message on stderr, got: {stderr}"
     );
 }
