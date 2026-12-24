@@ -126,7 +126,7 @@ shell = ["/bin/bash", "-c"]
 tools = ["read", "write", "edit", "grep", "glob", "bash"]
 ```
 
-也可以不建 bearbot 子代理，直接起 `hand left --profile <local-profile>` 接任意 ACP 客户端。注意 `mode=local` 要求本地有可执行的 ACP agent；`arm` 的 `[agent].command` 是本地路径。
+也可以不建 bearbot 子代理，直接起 `hand left --profile <local-profile>` 接任意 ACP 客户端。注意 `mode=local` 要求本地有可执行的 ACP agent；local 模式的 `[agent].command` 是本地路径。
 
 ## 6. 排错速查
 
