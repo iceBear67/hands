@@ -75,6 +75,7 @@ hand left --profile <路径或名称> [<target>] \
   [--backend <ssh|docker>] \
   [--cwd <目标工作目录>] \
   [--env KEY=VALUE]... \
+  [--attach <文件或目录路径>]... \
   [--remote-binary <目标平台右手二进制路径>] \
   [--remote-cache-dir <目标缓存目录>] \
   # SSH 后端覆盖参数
@@ -269,6 +270,13 @@ pub trait Backend: Send + Sync {
     /// 将本地待部署的 hand 二进制原子写入目标环境的 remote_bin_path 并赋予 0755 权限
     async fn provision(&self, local_bin: &Path, remote_bin_path: &str) -> anyhow::Result<()>;
 
+    /// 将本地附件文件或目录上传至目标环境的 remote_dir，保持原始名称并返回目标路径列表
+    async fn upload_attachments(
+        &self,
+        attachments: &[AttachmentSpec],
+        remote_dir: &str,
+    ) -> anyhow::Result<Vec<ResolvedAttachment>>;
+
     /// 在目标环境中执行 `<remote_bin_path> right`，返回用于 yamux 的标准输入输出流与标准错误流
     async fn spawn_right(&self, remote_bin_path: &str) -> anyhow::Result<RightStream>;
 }
@@ -299,7 +307,8 @@ pub trait Backend: Send + Sync {
    - 启用 SSH 心跳保活（`keepalive_interval`），链路中断时快速报错退出。
 2. **`probe`**：在 `russh` 会话上打开新 `session` 通道执行通用探测命令，解析标准输出构造 `ProbeInfo`。
 3. **`provision`**：在已建立的 `russh` 会话上打开通道并请求 `sftp` 子系统，创建 `russh_sftp::client::SftpSession`，分块上传至 `<remote_bin_path>.tmp.<local_pid>`，设置权限 `0o755`，随后通过 SFTP 原子重命名为 `<remote_bin_path>`（若并发部署导致目标已存在则验证后清理临时文件），最后关闭 SFTP 通道。
-4. **`spawn_right`**：打开 SSH `session` 通道执行 `<remote_bin_path> right`，将 SSH 通道主数据流封装为 `RightStream.io`，将扩展数据流（`stderr`）封装为 `RightStream.stderr`。
+4. **`upload_attachments`**：复用单条 `SftpSession` 在目标环境创建权限为 `0o700` 的独立临时目录，递归上传全部附件文件与目录，保留原始文件与目录名称（存在同名冲突时使用序号子目录隔离），并在遍历目录时检测符号链接环。
+5. **`spawn_right`**：打开 SSH `session` 通道执行 `<remote_bin_path> right`，将 SSH 通道主数据流封装为 `RightStream.io`，将扩展数据流（`stderr`）封装为 `RightStream.stderr`。
 
 ### 3.4 Docker 后端实现（`DockerBackend`）
 
@@ -358,6 +367,7 @@ pub enum InitRequest {
         args: Vec<String>,
         env: Vec<(String, String)>,
         cwd: Option<String>,
+        attach_dir: Option<String>,
     },
 }
 
@@ -406,6 +416,7 @@ pub struct InitResponse {
          "env": []
        }
        ```
+   - **附件说明注入（`local` 与 `remote` 通用）**：若启动时传入了 `--attach`，左手将附件路径说明追加至 `params.systemPrompt`（原请求未携带或为 `null` 时构造 `mode: "append"` 的 `SystemPrompt`；已携带时保留原有 `mode` 并在 `content` 末尾追加文本块）。`local` 模式填入本地绝对路径，`remote` 模式填入通过 SFTP 上传后的远程绝对路径。
 
 选用 `McpServer::Stdio` 作为注入形态的原因在于 ACP 协议规定所有 Agent 必须支持 `stdio` 传输（`http` 与 `sse` 属于可选能力），且同机 Unix Domain Socket 设置 `0600` 权限，不存在本地环回端口冲突或未授权访问风险。
 

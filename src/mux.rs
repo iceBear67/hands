@@ -34,6 +34,8 @@ pub enum InitRequest {
         args: Vec<String>,
         env: Vec<(String, String)>,
         cwd: Option<String>,
+        #[serde(default)]
+        attach_dir: Option<String>,
     },
 }
 

@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::{HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio};
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +23,7 @@ use tokio::process::Command;
 use yamux::Mode as YamuxMode;
 
 use crate::acp::{AcpProxyMode, LeftMcpRegistry, run_acp_proxy};
-use crate::backend::{connect_backend, ensure_right_hand};
+use crate::backend::{ResolvedAttachment, connect_backend, ensure_right_hand};
 use crate::config::{LeftArgs, Mode, load_left_config};
 use crate::mux::{
     ControlResponse, InitRequest, MuxOpener, MuxStream, StreamHeader, read_json_line,
@@ -316,11 +317,61 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn format_attached_files_prompt(attachments: &[ResolvedAttachment]) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "Attached files and directories for this session (accessible directly on the filesystem):\n",
+    );
+    for item in attachments {
+        let kind = if item.is_dir { "directory" } else { "file" };
+        text.push_str("- [");
+        text.push_str(kind);
+        text.push_str("] ");
+        text.push_str(&item.path);
+        text.push('\n');
+    }
+    Some(text)
+}
+
 pub async fn run(args: LeftArgs) -> Result<()> {
     let cfg = load_left_config(&args)?;
 
     let backend = connect_backend(&cfg.backend).await?;
     let remote_bin_path = ensure_right_hand(backend.as_ref(), &cfg.provision).await?;
+
+    let (resolved_attachments, remote_attach_dir) = match cfg.mode {
+        Mode::Local => {
+            let list = cfg
+                .attachments
+                .iter()
+                .map(|a| ResolvedAttachment {
+                    path: a.local_path.to_string_lossy().to_string(),
+                    is_dir: a.is_dir,
+                })
+                .collect();
+            (list, None)
+        }
+        Mode::Remote => {
+            if cfg.attachments.is_empty() {
+                (Vec::new(), None)
+            } else {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock before UNIX_EPOCH")
+                    .as_nanos();
+                let dir = format!("/tmp/bb-hands-attach-{}-{nanos:x}", std::process::id());
+                let uploaded = backend
+                    .upload_attachments(&cfg.attachments, &dir)
+                    .await
+                    .context("failed to upload attached files to remote host")?;
+                (uploaded, Some(dir))
+            }
+        }
+    };
+    let attached_prompt = format_attached_files_prompt(&resolved_attachments);
+
     let right_stream = backend.spawn_right(&remote_bin_path).await?;
 
     // Forward remote right-hand stderr to local stderr with [right] prefix.
@@ -359,6 +410,7 @@ pub async fn run(args: LeftArgs) -> Result<()> {
             args: cfg.agent.args.clone(),
             env: cfg.agent.env.clone(),
             cwd: cfg.agent.cwd.clone(),
+            attach_dir: remote_attach_dir,
         },
     };
 
@@ -405,6 +457,7 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                 agent_stdout,
                 agent_stdin,
                 cfg.agent.strip_client_capabilities,
+                attached_prompt,
                 AcpProxyMode::Local {
                     local_exe,
                     left_socket: sock_path.to_string_lossy().to_string(),
@@ -448,6 +501,7 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                 acp_r,
                 acp_w,
                 cfg.agent.strip_client_capabilities,
+                attached_prompt,
                 AcpProxyMode::Remote {
                     remote_bin: PathBuf::from(init_resp.remote_bin),
                     remote_socket,

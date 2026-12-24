@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agent_client_protocol_schema::v1::{
-    FileSystemCapabilities, InitializeRequest, McpServer, McpServerStdio,
+    ContentBlock, FileSystemCapabilities, InitializeRequest, McpServer, McpServerStdio,
+    SystemPrompt,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -80,6 +81,7 @@ fn is_session_setup_method(method: &str) -> bool {
 fn rewrite_client_message(
     line: &str,
     strip_client_capabilities: bool,
+    attached_prompt: Option<&str>,
     mode: &AcpProxyMode,
 ) -> Result<String> {
     let mut msg: Value = match serde_json::from_str(line) {
@@ -173,6 +175,23 @@ fn rewrite_client_message(
             }
         }
 
+        if let Some(prompt_text) = attached_prompt {
+            let system_prompt = match params_obj.get("systemPrompt") {
+                Some(existing) if !existing.is_null() => {
+                    let mut sp: SystemPrompt = serde_json::from_value(existing.clone())
+                        .context("failed to parse existing ACP systemPrompt")?;
+                    sp.content.push(ContentBlock::from(prompt_text));
+                    sp
+                }
+                _ => SystemPrompt::new(vec![ContentBlock::from(prompt_text)]),
+            };
+            params_obj.insert(
+                "systemPrompt".to_string(),
+                serde_json::to_value(system_prompt)
+                    .context("failed to serialize ACP systemPrompt")?,
+            );
+        }
+
         return serde_json::to_string(&msg).context("failed to serialize rewritten ACP message");
     }
 
@@ -185,6 +204,7 @@ pub async fn run_acp_proxy<CR, CW, AR, AW>(
     agent_in: AR,
     mut agent_out: AW,
     strip_client_capabilities: bool,
+    attached_prompt: Option<String>,
     mode: AcpProxyMode,
 ) -> Result<()>
 where
@@ -210,7 +230,12 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            let out_line = rewrite_client_message(trimmed, strip_client_capabilities, &mode)?;
+            let out_line = rewrite_client_message(
+                trimmed,
+                strip_client_capabilities,
+                attached_prompt.as_deref(),
+                &mode,
+            )?;
             agent_out
                 .write_all(out_line.as_bytes())
                 .await

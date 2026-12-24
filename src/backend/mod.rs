@@ -7,7 +7,13 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::config::{BackendConfig, ProvisionConfig};
+use crate::config::{AttachmentSpec, BackendConfig, ProvisionConfig};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAttachment {
+    pub path: String,
+    pub is_dir: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeInfo {
@@ -29,6 +35,11 @@ pub struct RightStream {
 pub trait Backend: Send + Sync {
     async fn probe(&self, cache_dir: &str, hash: &str) -> Result<ProbeInfo>;
     async fn provision(&self, local_bin: &Path, remote_bin_path: &str) -> Result<()>;
+    async fn upload_attachments(
+        &self,
+        attachments: &[AttachmentSpec],
+        remote_dir: &str,
+    ) -> Result<Vec<ResolvedAttachment>>;
     async fn spawn_right(&self, remote_bin_path: &str) -> Result<RightStream>;
 }
 

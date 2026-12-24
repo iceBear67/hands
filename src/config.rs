@@ -49,6 +49,10 @@ pub struct LeftArgs {
     #[arg(long = "env", value_name = "KEY=VALUE")]
     pub envs: Vec<String>,
 
+    /// Attach a local file or directory for the agent to read (repeatable)
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attachments: Vec<PathBuf>,
+
     /// Prebuilt target-platform hand binary path
     #[arg(long)]
     pub remote_binary: Option<PathBuf>,
@@ -206,12 +210,20 @@ fn default_tools() -> Vec<String> {
 }
 
 #[derive(Debug, Clone)]
+pub struct AttachmentSpec {
+    pub local_path: PathBuf,
+    pub file_name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct LeftConfig {
     pub mode: Mode,
     pub provision: ProvisionConfig,
     pub backend: BackendConfig,
     pub agent: AgentConfig,
     pub remote_mcp: RemoteMcpConfig,
+    pub attachments: Vec<AttachmentSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +295,61 @@ fn parse_env_pair(raw: &str) -> Result<(String, String)> {
         bail!("invalid --env entry `{raw}`: key cannot be empty");
     }
     Ok((k.to_string(), v.to_string()))
+}
+
+fn resolve_attachment(raw: &Path) -> Result<AttachmentSpec> {
+    let raw_str = raw
+        .to_str()
+        .ok_or_else(|| anyhow!("attachment path is not valid UTF-8: {}", raw.display()))?;
+    if raw_str.trim().is_empty() {
+        bail!("attachment path cannot be empty");
+    }
+
+    let expanded = expand_local_tilde(raw_str)?;
+    let mut abs: PathBuf = std::path::absolute(&expanded)
+        .with_context(|| format!("failed to resolve attachment path `{}`", raw.display()))?
+        .components()
+        .collect();
+
+    if abs.file_name().is_none() {
+        abs = std::fs::canonicalize(&abs)
+            .with_context(|| format!("failed to resolve attachment path `{}`", raw.display()))?;
+    }
+
+    let file_name = abs
+        .file_name()
+        .ok_or_else(|| anyhow!("attachment path `{}` has no file name", raw.display()))?
+        .to_str()
+        .ok_or_else(|| {
+            anyhow!(
+                "attachment path `{}` has a non-UTF-8 file name",
+                raw.display()
+            )
+        })?
+        .to_string();
+
+    let meta = std::fs::metadata(&abs).with_context(|| {
+        format!(
+            "attachment path `{}` does not exist or is not accessible",
+            abs.display()
+        )
+    })?;
+    let is_dir = if meta.is_dir() {
+        true
+    } else if meta.is_file() {
+        false
+    } else {
+        bail!(
+            "attachment path `{}` is neither a regular file nor a directory",
+            abs.display()
+        );
+    };
+
+    Ok(AttachmentSpec {
+        local_path: abs,
+        file_name,
+        is_dir,
+    })
 }
 
 struct ParsedSshTarget {
@@ -469,6 +536,11 @@ pub fn load_left_config(args: &LeftArgs) -> Result<LeftConfig> {
 
     let cwd = args.cwd.clone().or(profile.agent.cwd);
 
+    let mut attachments = Vec::with_capacity(args.attachments.len());
+    for raw in &args.attachments {
+        attachments.push(resolve_attachment(raw)?);
+    }
+
     Ok(LeftConfig {
         mode: profile.mode,
         provision: ProvisionConfig {
@@ -488,6 +560,7 @@ pub fn load_left_config(args: &LeftArgs) -> Result<LeftConfig> {
             shell: profile.remote_mcp.shell,
             tools: profile.remote_mcp.tools,
         },
+        attachments,
     })
 }
 

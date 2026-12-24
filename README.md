@@ -102,6 +102,7 @@ hand left --profile <路径或名称> [<target>] \
   [--backend <ssh|docker>] \
   [--cwd <目标工作目录>] \
   [--env KEY=VALUE]... \
+  [--attach <文件或目录路径>]... \
   [--remote-binary <目标平台右手二进制路径>] \
   [--remote-cache-dir <目标缓存目录>] \
   [--port <端口>] \
@@ -112,6 +113,7 @@ hand left --profile <路径或名称> [<target>] \
 
 - `--profile`：包含路径分隔符或以 `.toml` 结尾时按文件路径读取，否则读取 `~/.config/bb-hands/profiles/<name>.toml`。
 - `<target>`：支持 `ssh://[user@]<host>[:port]`、`[user@]<host>[:port]` 或 `ssh_config` 中的 `Host` 别名；省略时使用配置文件中的 `[backend].target`。命令行参数优先覆盖配置文件中的同名字段。
+- `--attach`：可重复指定本地文件或文件夹，启动时向 ACP 会话建立请求的 `systemPrompt` 追加附件位置说明（保留原始文件与目录名称）。`mode = "local"` 时直接使用本地绝对路径，不执行远程传输；`mode = "remote"` 时左手在启动阶段通过 SFTP 将附件上传至远程临时目录（若存在同名文件则自动分配子目录避免覆盖，同时保持原始文件名不变），并将远程绝对路径写入 `systemPrompt`，右手退出时自动删除该临时目录。
 - 日志输出至 `stderr`，可通过 `RUST_LOG` 调整日志级别（默认 `warn`）；远程右手的标准错误会附加 `[right] ` 前缀转发至本地 `stderr`。
 
 ## Profile 配置参考

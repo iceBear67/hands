@@ -22,6 +22,16 @@ impl Drop for SocketGuard {
     }
 }
 
+struct DirGuard(Option<PathBuf>);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 struct ProcessGroupGuard {
     pid: Option<u32>,
 }
@@ -178,7 +188,9 @@ pub async fn run() -> Result<()> {
             args,
             env,
             cwd,
+            attach_dir,
         } => {
+            let _attach_guard = DirGuard(attach_dir.map(PathBuf::from));
             let resolved_cwd = match resolve_target_cwd(cwd.as_deref()) {
                 Ok(p) => p,
                 Err(err) => {

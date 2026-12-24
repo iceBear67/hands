@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,8 +24,11 @@ use ssh2_config::{HostQuery, ParseRule, SshConfig, StrictHostKeyChecking};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
-use crate::backend::{Backend, ProbeInfo, RightStream, parse_probe_output, probe_shell_command, shell_quote};
-use crate::config::{SshConfigSpec, expand_local_tilde, expand_path_if_present};
+use crate::backend::{
+    Backend, ProbeInfo, ResolvedAttachment, RightStream, parse_probe_output, probe_shell_command,
+    shell_quote,
+};
+use crate::config::{AttachmentSpec, SshConfigSpec, expand_local_tilde, expand_path_if_present};
 
 struct SshClientHandler {
     known_host_names: Vec<String>,
@@ -528,6 +534,120 @@ async fn authenticate_handle(
     )
 }
 
+async fn sftp_upload_file(sftp: &SftpSession, local_path: &Path, remote_path: &str) -> Result<()> {
+    let mut local_file = tokio::fs::File::open(local_path)
+        .await
+        .with_context(|| format!("failed to open attachment file {}", local_path.display()))?;
+    let meta = local_file
+        .metadata()
+        .await
+        .with_context(|| format!("failed to read metadata for {}", local_path.display()))?;
+    let mut remote_file = sftp
+        .create(remote_path)
+        .await
+        .with_context(|| format!("failed to create remote attachment file `{remote_path}`"))?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = local_file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remote_file.write_all(&buf[..n]).await?;
+    }
+    remote_file.flush().await?;
+    remote_file.close().await?;
+
+    #[cfg(unix)]
+    {
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some((meta.permissions().mode() & 0o777) | 0o400);
+        sftp.set_metadata(remote_path, attrs)
+            .await
+            .with_context(|| format!("failed to set permissions on `{remote_path}`"))?;
+    }
+
+    Ok(())
+}
+
+fn sftp_upload_dir<'a>(
+    sftp: &'a SftpSession,
+    local_dir: &'a Path,
+    remote_dir: &'a str,
+    ancestors: &'a mut HashSet<(u64, u64)>,
+) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let meta = tokio::fs::metadata(local_dir)
+            .await
+            .with_context(|| format!("failed to read metadata for directory {}", local_dir.display()))?;
+
+        #[cfg(unix)]
+        let dir_id = (meta.dev(), meta.ino());
+        #[cfg(unix)]
+        if !ancestors.insert(dir_id) {
+            bail!(
+                "symlink cycle detected while uploading attachment directory {}",
+                local_dir.display()
+            );
+        }
+
+        sftp.create_dir(remote_dir)
+            .await
+            .with_context(|| format!("failed to create remote attachment directory `{remote_dir}`"))?;
+
+        #[cfg(unix)]
+        {
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = Some((meta.permissions().mode() & 0o777) | 0o700);
+            sftp.set_metadata(remote_dir, attrs)
+                .await
+                .with_context(|| format!("failed to set permissions on `{remote_dir}`"))?;
+        }
+
+        let mut entries = Vec::new();
+        let mut rd = tokio::fs::read_dir(local_dir)
+            .await
+            .with_context(|| format!("failed to read attachment directory {}", local_dir.display()))?;
+        while let Some(entry) = rd.next_entry().await? {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("non-UTF-8 entry name in attachment directory {}", local_dir.display()))?;
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let upload_res: Result<()> = async {
+            for (name, child_local) in entries {
+                let child_remote = format!("{remote_dir}/{name}");
+                let child_meta = tokio::fs::metadata(&child_local).await.with_context(|| {
+                    format!(
+                        "failed to access attached entry {}",
+                        child_local.display()
+                    )
+                })?;
+                if child_meta.is_dir() {
+                    sftp_upload_dir(sftp, &child_local, &child_remote, ancestors).await?;
+                } else if child_meta.is_file() {
+                    sftp_upload_file(sftp, &child_local, &child_remote).await?;
+                } else {
+                    bail!(
+                        "unsupported file type in attachment: {}",
+                        child_local.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        #[cfg(unix)]
+        ancestors.remove(&dir_id);
+
+        upload_res
+    })
+}
+
 impl SshBackend {
     pub async fn connect(spec: &SshConfigSpec) -> Result<Self> {
         let ssh_config = load_ssh_config(spec.ssh_config.as_deref())?;
@@ -646,6 +766,79 @@ impl Backend for SshBackend {
 
         let _ = sftp.close().await;
         Ok(())
+    }
+
+    async fn upload_attachments(
+        &self,
+        attachments: &[AttachmentSpec],
+        remote_dir: &str,
+    ) -> Result<Vec<ResolvedAttachment>> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let channel = self
+            .session
+            .handle
+            .channel_open_session()
+            .await
+            .context("failed to open SSH session channel for SFTP attachment upload")?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .context("failed to request remote SFTP subsystem for attachments")?;
+
+        let sftp = SftpSession::new(channel.into_stream())
+            .await
+            .context("failed to initialize SFTP session for attachments")?;
+
+        sftp.create_dir(remote_dir)
+            .await
+            .with_context(|| format!("failed to create remote attach root `{remote_dir}`"))?;
+        let mut root_attrs = FileAttributes::empty();
+        root_attrs.permissions = Some(0o700);
+        sftp.set_metadata(remote_dir, root_attrs)
+            .await
+            .with_context(|| format!("failed to chmod 0700 `{remote_dir}`"))?;
+
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for att in attachments {
+            *name_counts.entry(att.file_name.as_str()).or_insert(0) += 1;
+        }
+
+        let mut resolved = Vec::with_capacity(attachments.len());
+        let mut ancestors = HashSet::new();
+
+        for (idx, att) in attachments.iter().enumerate() {
+            let dest = if name_counts[att.file_name.as_str()] > 1 {
+                let parent = format!("{remote_dir}/{}", idx + 1);
+                sftp.create_dir(&parent)
+                    .await
+                    .with_context(|| format!("failed to create remote attach subdir `{parent}`"))?;
+                let mut sub_attrs = FileAttributes::empty();
+                sub_attrs.permissions = Some(0o700);
+                sftp.set_metadata(&parent, sub_attrs)
+                    .await
+                    .with_context(|| format!("failed to chmod 0700 `{parent}`"))?;
+                format!("{parent}/{}", att.file_name)
+            } else {
+                format!("{remote_dir}/{}", att.file_name)
+            };
+
+            if att.is_dir {
+                sftp_upload_dir(&sftp, &att.local_path, &dest, &mut ancestors).await?;
+            } else {
+                sftp_upload_file(&sftp, &att.local_path, &dest).await?;
+            }
+
+            resolved.push(ResolvedAttachment {
+                path: dest,
+                is_dir: att.is_dir,
+            });
+        }
+
+        let _ = sftp.close().await;
+        Ok(resolved)
     }
 
     async fn spawn_right(&self, remote_bin_path: &str) -> Result<RightStream> {

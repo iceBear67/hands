@@ -299,8 +299,13 @@ for raw in sys.stdin:
                 "method": method,
                 "receivedCwd": params.get("cwd"),
                 "mcpServers": params.get("mcpServers", []),
+                "systemPrompt": params.get("systemPrompt"),
             },
         }
+    elif method == "test/read_file":
+        with open(params["path"], "r", encoding="utf-8") as f:
+            content = f.read()
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": content}}
     elif method == "test/mcp_call":
         srv = state["mcp_servers"][params["server"]]
         out = call_mcp_stdio(srv, params.get("calls", []))
@@ -1404,4 +1409,428 @@ tools = ["read", "bash"]
 
     let _ = ssh_agent.kill();
     let _ = ssh_agent.wait();
+}
+
+fn parse_attached_entries(prompt_text: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for line in prompt_text.lines() {
+        if let Some(rest) = line.strip_prefix("- [file] ") {
+            entries.push(("file".to_string(), rest.to_string()));
+        } else if let Some(rest) = line.strip_prefix("- [directory] ") {
+            entries.push(("directory".to_string(), rest.to_string()));
+        }
+    }
+    entries
+}
+
+#[tokio::test]
+async fn test_attach_local_mode_system_prompt_without_transfer() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+
+    let notes_file = work.path().join("notes.md");
+    std::fs::write(&notes_file, "local notes content").unwrap();
+
+    let real_target = work.path().join("underlying.txt");
+    std::fs::write(&real_target, "via symlink content").unwrap();
+    let alias_link = work.path().join("alias.md");
+    std::os::unix::fs::symlink(&real_target, &alias_link).unwrap();
+
+    let bundle_dir = work.path().join("bundle");
+    std::fs::create_dir_all(bundle_dir.join("sub")).unwrap();
+    std::fs::write(bundle_dir.join("sub/data.txt"), "nested local data").unwrap();
+
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("local-attach.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "--attach",
+            notes_file.to_str().unwrap(),
+            "--attach",
+            alias_link.to_str().unwrap(),
+            "--attach",
+            bundle_dir.to_str().unwrap(),
+            "testbox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left (local attach)");
+
+    let left_pid = child.id().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. session/new without systemPrompt -> mode=append with attached paths (no SFTP upload)
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/tmp", "mcpServers": [] }
+        }),
+    )
+    .await;
+    let resp = recv_json_line(&mut stdout).await;
+    let sp = &resp["result"]["systemPrompt"];
+    assert_eq!(sp["mode"], json!("append"));
+    let blocks = sp["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    let prompt_text = blocks[0]["text"].as_str().unwrap();
+    let entries = parse_attached_entries(prompt_text);
+    assert_eq!(entries.len(), 3, "prompt_text={prompt_text}");
+    assert_eq!(entries[0], ("file".to_string(), notes_file.to_string_lossy().to_string()));
+    // Symlink filename is preserved rather than replaced by underlying target name
+    assert_eq!(entries[1], ("file".to_string(), alias_link.to_string_lossy().to_string()));
+    assert_eq!(entries[2], ("directory".to_string(), bundle_dir.to_string_lossy().to_string()));
+
+    // Verify no /tmp/bb-hands-attach-<left_pid>-* directory was created in local mode
+    let attach_prefix = format!("bb-hands-attach-{left_pid}-");
+    let leaked: Vec<_> = std::fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&attach_prefix))
+        .collect();
+    assert!(leaked.is_empty(), "local mode must not upload attachments to remote tmp");
+
+    // 2. Local agent can directly read all attached paths from systemPrompt
+    for (req_id, path, expected) in [
+        (2, entries[0].1.clone(), "local notes content"),
+        (3, entries[1].1.clone(), "via symlink content"),
+        (4, format!("{}/sub/data.txt", entries[2].1), "nested local data"),
+    ] {
+        send_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "test/read_file",
+                "params": { "path": path }
+            }),
+        )
+        .await;
+        let r = recv_json_line(&mut stdout).await;
+        assert_eq!(r["result"]["content"], json!(expected));
+    }
+
+    // 3. Existing systemPrompt (append and override) preserves mode & appends block
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/load",
+            "params": {
+                "sessionId": "s-1",
+                "cwd": "/tmp",
+                "mcpServers": [],
+                "systemPrompt": {
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": "client append prompt" }]
+                }
+            }
+        }),
+    )
+    .await;
+    let load_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(load_resp["result"]["systemPrompt"]["mode"], json!("append"));
+    let load_blocks = load_resp["result"]["systemPrompt"]["content"].as_array().unwrap();
+    assert_eq!(load_blocks.len(), 2);
+    assert_eq!(load_blocks[0]["text"], json!("client append prompt"));
+    assert!(load_blocks[1]["text"].as_str().unwrap().contains("notes.md"));
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/resume",
+            "params": {
+                "sessionId": "s-1",
+                "cwd": "/tmp",
+                "mcpServers": [],
+                "systemPrompt": {
+                    "mode": "override",
+                    "content": [{ "type": "text", "text": "client override prompt" }]
+                }
+            }
+        }),
+    )
+    .await;
+    let resume_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(resume_resp["result"]["systemPrompt"]["mode"], json!("override"));
+    let resume_blocks = resume_resp["result"]["systemPrompt"]["content"].as_array().unwrap();
+    assert_eq!(resume_blocks.len(), 2);
+    assert_eq!(resume_blocks[0]["text"], json!("client override prompt"));
+    assert!(resume_blocks[1]["text"].as_str().unwrap().contains("alias.md"));
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn test_attach_remote_mode_sftp_transfer_and_cleanup() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    // Prepare single file, nested directory, and two distinct files with the same filename
+    let report_file = work.path().join("report.txt");
+    std::fs::write(&report_file, "remote report body").unwrap();
+
+    let configs_dir = work.path().join("configs");
+    std::fs::create_dir_all(configs_dir.join("nested")).unwrap();
+    std::fs::write(configs_dir.join("app.toml"), "key = \"val\"\n").unwrap();
+    std::fs::write(configs_dir.join("nested/deep.txt"), "deep remote content").unwrap();
+
+    let dup_dir_a = work.path().join("dir_a");
+    let dup_dir_b = work.path().join("dir_b");
+    std::fs::create_dir_all(&dup_dir_a).unwrap();
+    std::fs::create_dir_all(&dup_dir_b).unwrap();
+    let dup_a = dup_dir_a.join("dup.txt");
+    let dup_b = dup_dir_b.join("dup.txt");
+    std::fs::write(&dup_a, "content from A").unwrap();
+    std::fs::write(&dup_b, "content from B").unwrap();
+
+    let agent_script = work.path().join("remote_acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("remote-attach.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "remote"
+
+[provision]
+remote_cache_dir = "{}"
+
+[backend]
+type = "ssh"
+target = "testbox"
+ssh_config = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+"#,
+            remote_cache.display(),
+            ssh_cfg.display(),
+            agent_script.display(),
+            remote_workspace.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--attach",
+            report_file.to_str().unwrap(),
+            "--attach",
+            configs_dir.to_str().unwrap(),
+            "--attach",
+            dup_a.to_str().unwrap(),
+            "--attach",
+            dup_b.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left (remote attach)");
+
+    let left_pid = child.id().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/ignored", "mcpServers": [] }
+        }),
+    )
+    .await;
+    let resp = recv_json_line(&mut stdout).await;
+    let sp = &resp["result"]["systemPrompt"];
+    assert_eq!(sp["mode"], json!("append"));
+    let prompt_text = sp["content"][0]["text"].as_str().unwrap();
+    let entries = parse_attached_entries(prompt_text);
+    assert_eq!(entries.len(), 4, "prompt_text={prompt_text}");
+
+    let attach_prefix = format!("/tmp/bb-hands-attach-{left_pid}-");
+    for (_, path) in &entries {
+        assert!(
+            path.starts_with(&attach_prefix),
+            "expected remote path under {attach_prefix}, got {path}"
+        );
+    }
+
+    assert_eq!(entries[0].0, "file");
+    assert_eq!(Path::new(&entries[0].1).file_name().unwrap(), "report.txt");
+    assert_ne!(entries[0].1, report_file.to_string_lossy());
+
+    assert_eq!(entries[1].0, "directory");
+    assert_eq!(Path::new(&entries[1].1).file_name().unwrap(), "configs");
+    assert_ne!(entries[1].1, configs_dir.to_string_lossy());
+
+    assert_eq!(entries[2].0, "file");
+    assert_eq!(Path::new(&entries[2].1).file_name().unwrap(), "dup.txt");
+    assert_eq!(entries[3].0, "file");
+    assert_eq!(Path::new(&entries[3].1).file_name().unwrap(), "dup.txt");
+    assert_ne!(entries[2].1, entries[3].1, "duplicate filenames must not overwrite each other");
+
+    let remote_attach_root = Path::new(&entries[0].1).parent().unwrap().to_path_buf();
+    assert!(remote_attach_root.exists());
+
+    // Remote agent reads all transferred files at the remote paths from systemPrompt
+    for (req_id, path, expected) in [
+        (2, entries[0].1.clone(), "remote report body"),
+        (3, format!("{}/app.toml", entries[1].1), "key = \"val\"\n"),
+        (4, format!("{}/nested/deep.txt", entries[1].1), "deep remote content"),
+        (5, entries[2].1.clone(), "content from A"),
+        (6, entries[3].1.clone(), "content from B"),
+    ] {
+        send_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "test/read_file",
+                "params": { "path": path }
+            }),
+        )
+        .await;
+        let r = recv_json_line(&mut stdout).await;
+        assert_eq!(r["result"]["content"], json!(expected));
+    }
+
+    // session/fork with existing systemPrompt merges cleanly
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/fork",
+            "params": {
+                "sessionId": "s-1",
+                "cwd": "/ignored",
+                "mcpServers": [],
+                "systemPrompt": {
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": "existing fork prompt" }]
+                }
+            }
+        }),
+    )
+    .await;
+    let fork_resp = recv_json_line(&mut stdout).await;
+    let fork_blocks = fork_resp["result"]["systemPrompt"]["content"].as_array().unwrap();
+    assert_eq!(fork_blocks.len(), 2);
+    assert_eq!(fork_blocks[0]["text"], json!("existing fork prompt"));
+    assert!(fork_blocks[1]["text"].as_str().unwrap().contains("report.txt"));
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+
+    // Wait briefly for remote hand right to exit and drop DirGuard
+    for _ in 0..40 {
+        if !remote_attach_root.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !remote_attach_root.exists(),
+        "remote attach directory {} was not cleaned up on exit",
+        remote_attach_root.display()
+    );
+}
+
+#[tokio::test]
+async fn test_attach_missing_path_fails_fast() {
+    let work = TempDir::new().unwrap();
+    let profile_path = work.path().join("profile.toml");
+    std::fs::write(
+        &profile_path,
+        r#"
+mode = "local"
+[agent]
+command = "true"
+"#,
+    )
+    .unwrap();
+
+    let missing = work.path().join("does-not-exist.txt");
+    let out = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--attach",
+            missing.to_str().unwrap(),
+            "dummy-host",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+
+    assert!(!out.status.success(), "missing --attach path must fail fast");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does-not-exist.txt"),
+        "expected stderr to mention missing path, got: {stderr}"
+    );
 }
