@@ -1,5 +1,5 @@
 ---
-name: hands
+name: bearbot-hands
 description: 在 bearbot 中通过 hands（hand）把远程 ACP agent 接入为后台子代理，或让本地 ACP agent 借用远程服务器的文件/命令工具。涉及 bearbot ACP 子代理定义（transport: acp）、把 bearbot 传入的 BEARBOT_SUBAGENT_ATTACHED_FILES 转成 hand --attach 的 wrapper、hand profile/SSH/附件/宿主工具共享和排错时使用。
 ---
 
@@ -10,7 +10,7 @@ description: 在 bearbot 中通过 hands（hand）把远程 ACP agent 接入为�
 - `mode = "remote"`：把目标机上已有的 ACP agent（例如 Grok Build 的 `grok agent stdio`）接成 bearbot 的 ACP 后台子代理；目标 agent 直接操作目标机文件/命令，同时在 ACP `session/new` 里由 bearbot 声明的宿主工具会经反向 yamux 桥到目标机使用。
 - `mode = "local"`：在本地启动一个 ACP agent（如 `claude-code-acp`），把目标机的 `read / write / edit / grep / glob / bash` 通过 MCP 挂给它，适合「本地模型 agent + 临时操作远程服务器」。
 
-本文件放到 bearbot 的 `.pi/skills/hands/SKILL.md`；同名子代理定义放在 `.pi/agents/`。
+本文件放到 bearbot 的 `.pi/skills/bearbot-hands/SKILL.md`；同名子代理定义放在 `.pi/agents/`。
 
 ## 1. 前提
 

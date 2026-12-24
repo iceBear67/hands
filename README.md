@@ -180,6 +180,10 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
 cargo test
 ```
 
+## Agent Skill（bearbot）
+
+本仓库附带一份面向 [bearbot](https://github.com/iceBear67/bearbot) 用户的 Agent Skill：[`.agents/skills/bearbot-hands/SKILL.md`](.agents/skills/bearbot-hands/SKILL.md)。它说明如何把 `hand` 配置成 bearbot 的 ACP 后台子代理（`transport: acp`）、把 `BEARBOT_SUBAGENT_ATTACHED_FILES` 转成 `--attach` 的 wrapper、`remote`/`local` profile、远程 agent 的 steer/resume 和排错；使用 bearbot 的话可以直接把该目录复制到 `.pi/skills/bearbot-hands/`。
+
 ## 架构设计
 
 详细协议与模块设计参见 [DESIGN.md](DESIGN.md)。
