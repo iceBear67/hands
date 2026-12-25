@@ -11,14 +11,14 @@
 ### `mode = "local"`（本地 Agent + 远程工具）
 
 1. 左手按配置文件在本地启动 Agent（配合启动参数禁用 Agent 内置的本地文件读写与命令执行工具），并默认屏蔽 ACP `clientCapabilities.fs` 与 `clientCapabilities.terminal`。
-2. 收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留原有 `mcpServers`，并追加指向右手 MCP 服务器的条目。
-3. Agent 调用 `read`、`write`、`edit`、`grep`、`glob`、`bash` 时，工具调用经由 SSH 与 `yamux` 隧道在目标环境中执行。
+2. 收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留原有 `mcpServers`，追加指向右手 MCP 服务器（默认名称 `remote`）的条目，并在 `systemPrompt` 中追加该服务器名称与 `list_tools` 的使用说明。
+3. Agent 调用 `read`、`write`、`edit`、`grep`、`glob`、`bash`、`list_tools` 时，工具调用经由 SSH 与 `yamux` 隧道在目标环境中执行。
 
 ### `mode = "remote"`（远程 Agent + 本地宿主 MCP）
 
 1. 左手通过控制流指示右手在目标环境中以指定工作目录与环境变量启动远程 Agent。
-2. 收到会话建立请求时，左手将请求中的 `cwd` 替换为目标工作目录，记录本地客户端传入的全部宿主 `mcpServers`（支持 `stdio`、Streamable HTTP、旧版 HTTP+SSE），并将其改写为指向目标环境内 `hand mcp-bridge` 的配置。
-3. 远程 Agent 直接操作目标环境的文件系统与命令行，调用宿主 MCP 工具时由右手经反向 `yamux` 流转发回本地左手执行。
+2. 收到会话建立请求时，左手将请求中的 `cwd` 替换为目标工作目录，记录本地客户端传入的全部宿主 `mcpServers`（支持 `stdio`、Streamable HTTP、旧版 HTTP+SSE），将其改写为指向目标环境内 `hand mcp-bridge` 的配置，同时追加由左手提供 `list_tools` 的 `hand` 自身 MCP 服务器（默认名称 `remote`，若与宿主服务器重名则自动顺延为 `remote-1` 等），并在 `systemPrompt` 中追加全部注入与桥接的 MCP 服务器名称及 `list_tools` 说明。
+3. 远程 Agent 直接操作目标环境的文件系统与命令行，调用宿主 MCP 工具或 `list_tools` 时由右手经反向 `yamux` 流转发回本地左手执行。
 
 ### 自动部署（Provision）
 
@@ -148,16 +148,16 @@ env_passthrough = ["ANTHROPIC_API_KEY"]     # 从本地环境透传，缺失时�
 [agent.env]
 ANTHROPIC_BASE_URL = "https://api.example.com"
 
-# 可选：仅 local 模式生效，控制右手提供的 MCP 工具
+# 可选：配置 hand 注入的 MCP 服务器（server_name 在 local 与 remote 模式下均生效；shell 与 tools 仅 local 模式生效）
 [remote_mcp]
 server_name = "remote"
 shell = ["/bin/bash", "-c"]
 tools = ["read", "write", "edit", "grep", "glob", "bash"]
 ```
 
-## 右手内置 MCP 工具
+## 内置 MCP 工具
 
-`local` 模式下右手内置以下工具，所有相对路径基于目标工作目录解析：
+`local` 模式下右手内置以下工具，所有相对路径基于目标工作目录解析；`list_tools` 在 `local` 与 `remote` 两种模式下始终可用：
 
 | 工具 | 参数 | 说明 |
 | :--- | :--- | :--- |
@@ -167,6 +167,7 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
 | `grep` | `pattern`, `path?`, `glob?`, `case_insensitive?`, `max_results?` | 正则检索文本，遵循 `.gitignore`，跳过 `.git` 目录与二进制文件 |
 | `glob` | `pattern`, `path?`, `max_results?` | 按通配规则列出文件路径，遵循 `.gitignore` 并跳过 `.git` 目录 |
 | `bash` | `command`, `cwd?`, `timeout_secs?` | 在独立进程组中执行命令，返回退出码、标准输出与标准错误，超时后终止整组进程 |
+| `list_tools` | 无 | 按 MCP 服务器分组列出当前会话中由 `hand` 注入及桥接的全部工具名称与描述 |
 
 ## 跨平台部署
 

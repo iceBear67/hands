@@ -25,6 +25,7 @@ pub enum StreamHeader {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum InitRequest {
     Local {
+        server_name: String,
         remote_cwd: Option<String>,
         tools: Vec<String>,
         shell: Vec<String>,

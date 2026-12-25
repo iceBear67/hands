@@ -26,6 +26,7 @@ use crate::mux::MuxStream;
 
 #[derive(Debug, Clone)]
 pub struct RightMcpServer {
+    server_name: String,
     root_cwd: PathBuf,
     shell: Vec<String>,
     enabled_tools: HashSet<String>,
@@ -95,9 +96,18 @@ struct BashArgs {
     timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListToolsArgs {}
+
 impl RightMcpServer {
-    pub fn new(root_cwd: PathBuf, shell: Vec<String>, tools: Vec<String>) -> Self {
+    pub fn new(
+        server_name: String,
+        root_cwd: PathBuf,
+        shell: Vec<String>,
+        tools: Vec<String>,
+    ) -> Self {
         Self {
+            server_name,
             root_cwd,
             shell,
             enabled_tools: tools.into_iter().collect(),
@@ -157,7 +167,17 @@ impl RightMcpServer {
                 schema_for_type::<BashArgs>(),
             ));
         }
+        tools.push(Tool::new(
+            "list_tools",
+            "List all tools provided by hand-injected and bridged MCP servers",
+            schema_for_type::<ListToolsArgs>(),
+        ));
         tools
+    }
+
+    fn exec_list_tools(&self) -> String {
+        let tools = self.build_tool_list();
+        crate::mcp_left::format_tools_by_server(&[(self.server_name.as_str(), tools.as_slice())])
     }
 
     async fn exec_read(&self, args: ReadArgs) -> Result<String> {
@@ -530,6 +550,10 @@ impl ServerHandler for RightMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, McpError> {
         let name = request.name.as_ref();
+        if name == "list_tools" {
+            let _args: ListToolsArgs = parse_tool_args(request.arguments)?;
+            return Ok(ok_or_tool_error(Ok(self.exec_list_tools())));
+        }
         if !self.enabled_tools.contains(name) {
             return Err(McpError::invalid_params(
                 format!("tool `{name}` is not enabled"),

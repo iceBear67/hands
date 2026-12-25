@@ -150,6 +150,7 @@ pub async fn run() -> Result<()> {
 
     match init_req {
         InitRequest::Local {
+            server_name,
             remote_cwd,
             tools,
             shell,
@@ -163,7 +164,7 @@ pub async fn run() -> Result<()> {
             write_json_line(&mut ctrl_stream, &resp).await?;
             let _ = ctrl_stream.shutdown().await;
 
-            let server = RightMcpServer::new(resolved_cwd, shell, tools);
+            let server = RightMcpServer::new(server_name, resolved_cwd, shell, tools);
             while let Some(mut stream) = mux.inbound.recv().await {
                 let server = server.clone();
                 tokio::spawn(async move {

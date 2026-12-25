@@ -3,6 +3,7 @@ mod backend;
 mod config;
 mod left;
 mod mcp_bridge;
+mod mcp_left;
 mod mcp_right;
 mod mux;
 mod right;

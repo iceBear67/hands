@@ -25,7 +25,7 @@ flowchart LR
 2. 左手通过 `control` 流告知右手当前为 `local` 模式、目标工作目录以及启用的远程工具列表。
 3. 左手按 profile 配置在本地启动目标 Agent 进程（命令行参数中关闭内置的文件读写与命令执行工具），并创建本地临时 Unix Domain Socket。
 4. 左手转发 `initialize` 请求，默认清除 `clientCapabilities.fs` 与 `clientCapabilities.terminal`，防止本地 Agent 通过 ACP 客户端能力回调本地文件系统或本地终端。
-5. 当收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留本地客户端原本传入的 `mcpServers`，并在列表中追加指向右手 MCP 服务器的 `McpServer::Stdio` 配置（命令为本地 `hand mcp-bridge --socket <left_sock> --route right`）。
+5. 当收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留本地客户端原本传入的 `mcpServers`，在列表中追加指向右手 MCP 服务器的 `McpServer::Stdio` 配置（命令为本地 `hand mcp-bridge --socket <left_sock> --route right`），并在 `systemPrompt` 中追加该 MCP 服务器名称与 `list_tools` 说明。
 6. 本地 Agent 调用远程工具时，`hand mcp-bridge` 连接左手 Unix Domain Socket，左手打开一条 `mcp_right` 类型的 `yamux` 流直连右手内置的 `rmcp` 服务器，工具调用最终在目标环境内执行。
 
 ### 1.2 模式二：Agent 在目标环境（`mode = "remote"`）
@@ -50,6 +50,7 @@ flowchart LR
    - 若 profile 或命令行指定了目标工作目录，左手将请求中的 `cwd` 替换为目标工作目录。
    - 左手记录请求中传入的所有宿主 `mcpServers`（支持 `stdio`、`http`、`sse` 三种传输类型），为每一项分配唯一路由标识并存入 `LeftMcpRegistry`。
    - 左手将请求中的每一项 `mcpServers` 改写为 `McpServer::Stdio`，保留原始 `name`，命令指向右手返回的 `<remote_hand_bin> mcp-bridge --socket <remote_sock> --route left:<route_id>`。
+   - 左手同时为该会话注入提供 `list_tools` 的 `hand` 自身 MCP 服务器（默认名称取 `[remote_mcp].server_name` 即 `"remote"`，若与宿主服务器重名则顺延为 `"remote-1"` 等），并在 `systemPrompt` 中追加全部桥接宿主 MCP 服务器名称、`hand` 服务器名称及 `list_tools` 说明。
 7. 目标 Agent 调用宿主 MCP 工具时，目标环境内的 `hand mcp-bridge` 连接右手 Unix Domain Socket，右手向左手反向打开一条 `mcp_left` 类型的 `yamux` 流，左手按路由标识调度对应的本地宿主 MCP 服务器完成调用。
 
 ### 1.3 两只手的 MCP 服务器职责划分
@@ -58,8 +59,8 @@ flowchart LR
 
 | 角色 | 生效模式 | 对外提供的内容 | 实现方式 |
 | :--- | :--- | :--- | :--- |
-| 右手 MCP 服务器 | `local` 模式 | 目标环境的 `read`、`write`、`edit`、`grep`、`glob`、`bash` 工具 | `rmcp` 服务器直接运行在 `yamux` 流之上 |
-| 左手 MCP 服务器 | `remote` 模式 | 会话建立阶段记录的本地宿主 `mcpServers` | 按传输类型桥接本地 `stdio` 子进程、Streamable HTTP 或 SSE MCP 服务 |
+| 右手 MCP 服务器 | `local` 模式 | 目标环境的 `read`、`write`、`edit`、`grep`、`glob`、`bash` 与 `list_tools` 工具 | `rmcp` 服务器直接运行在 `yamux` 流之上 |
+| 左手 MCP 服务器 | `remote` 模式 | 会话建立阶段记录的本地宿主 `mcpServers` 桥接，以及汇总宿主与自身工具的 `list_tools` | 宿主服务按传输类型桥接本地 `stdio` 子进程、Streamable HTTP 或 SSE；`list_tools` 由运行在 `yamux` 流之上的 `rmcp` 服务器提供 |
 
 最终提供给 Agent 的文件系统与命令行工具全部指向目标环境：在 `local` 模式下通过右手 MCP 服务器提供；在 `remote` 模式下由目标环境内的 Agent 直接执行，左手仅桥接宿主 MCP 服务器，不提供本地文件系统或本地命令行工具。
 
@@ -358,6 +359,7 @@ pub trait Backend: Send + Sync {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum InitRequest {
     Local {
+        server_name: String,
         remote_cwd: Option<String>,
         tools: Vec<String>,
         shell: Vec<String>,
@@ -416,7 +418,10 @@ pub struct InitResponse {
          "env": []
        }
        ```
-   - **附件说明注入（`local` 与 `remote` 通用）**：若启动时传入了 `--attach`，左手将附件路径说明追加至 `params.systemPrompt`（原请求未携带或为 `null` 时构造 `mode: "append"` 的 `SystemPrompt`；已携带时保留原有 `mode` 并在 `content` 末尾追加文本块）。`local` 模式填入本地绝对路径，`remote` 模式填入通过 SFTP 上传后的远程绝对路径。
+     - 同时向 `params.mcpServers` 追加提供 `list_tools` 的 `hand` 自身 MCP 服务器（默认名称取 `[remote_mcp].server_name` 即 `"remote"`，与宿主服务器重名时依次顺延为 `"remote-1"`、`"remote-2"`），其路由注册在同一 `LeftMcpRegistry` 中并绑定本次会话的宿主服务器列表。
+   - **`systemPrompt` 追加（`local` 与 `remote` 通用）**：左手在每次会话建立请求中均向 `params.systemPrompt` 追加文本块（原请求未携带或为 `null` 时构造 `mode: "append"` 的 `SystemPrompt`；已携带时保留原有 `mode` 并在 `content` 末尾追加文本块），内容包含：
+     - 若启动时传入了 `--attach`，列出附件路径说明（`local` 模式填入本地绝对路径，`remote` 模式填入通过 SFTP 上传后的远程绝对路径）。
+     - 列出本次会话中由 `hand` 注入或改写桥接的全部 MCP 服务器名称，并说明可通过对应服务器上的 `list_tools` 工具查询全部可用工具名称与描述。
 
 选用 `McpServer::Stdio` 作为注入形态的原因在于 ACP 协议规定所有 Agent 必须支持 `stdio` 传输（`http` 与 `sse` 属于可选能力），且同机 Unix Domain Socket 设置 `0600` 权限，不存在本地环回端口冲突或未授权访问风险。
 
@@ -451,17 +456,17 @@ pub struct InitResponse {
 | `grep` | `pattern`, `path?`, `glob?`, `case_insensitive?`, `max_results?` | 使用 `ignore` + `grep-searcher` + `grep-regex` 在目标环境内纯 Rust 搜索，自动遵循 `.gitignore` 并跳过二进制文件 |
 | `glob` | `pattern`, `path?`, `max_results?` | 使用 `ignore` 匹配并列出符合通配规则的文件路径 |
 | `bash` | `command`, `cwd?`, `timeout_secs?` | 使用配置的 `shell` 执行命令，在独立进程组（`process_group(0)`）中运行；捕获 `stdout`、`stderr` 与退出码，超时后向整个进程组发送终止信号 |
+| `list_tools` | 无 | 始终启用；按 `[<server_name>]` 分组返回当前右手 MCP 服务器所有已启用工具的名称与描述 |
 
-### 6.2 左手 MCP 桥接服务（`left.rs`）
+### 6.2 左手 MCP 桥接与 `list_tools` 服务（`left.rs` / `mcp_left.rs`）
 
-左手在收到右手反向打开的 `mcp_left` `yamux` 流后，根据 `route` 从 `LeftMcpRegistry` 查找原始 `McpServer` 定义（未找到则立即记录错误并关闭流），按传输类型执行桥接：
+左手在收到右手反向打开的 `mcp_left` `yamux` 流后，根据 `route` 从 `LeftMcpRegistry` 查找路由条目（未找到则立即记录错误并关闭流）：
 
-1. **`McpServer::Stdio(cfg)`**：
-   - 在本地启动 `cfg.command`（附加 `cfg.args` 与 `cfg.env`，启用 `kill_on_drop(true)`），将其标准输入输出与 `yamux` 流直接双向转发，保持全部 MCP 协议能力与通知原样通过。
-2. **`McpServer::Http(cfg)`（Streamable HTTP）**：
-   - 使用 `rmcp` 的 `StreamableHttpClientTransport` 连接本地 `cfg.url`（附带 `cfg.headers`），将 `yamux` 流封装为 `rmcp::transport::AsyncRwTransport`，在两条 `Transport` 之间直接双向转发 `ClientJsonRpcMessage` 与 `ServerJsonRpcMessage`。
-3. **`McpServer::Sse(cfg)`（旧版 HTTP+SSE）**：
-   - 使用 `reqwest` 与 `sse-stream` 建立到 `cfg.url` 的 SSE 连接（附带 `cfg.headers`），读取首个 `endpoint` 事件取得 POST 地址，随后并发将 `yamux` 流中的 JSON-RPC 行通过 HTTP POST 发送至该地址，并将 SSE `message` 事件负载按行写回 `yamux` 流。
+- **宿主 MCP 桥接条目**：按传输类型执行桥接：
+  1. **`McpServer::Stdio(cfg)`**：在本地启动 `cfg.command`（附加 `cfg.args` 与 `cfg.env`，启用 `kill_on_drop(true)`），将其标准输入输出与 `yamux` 流直接双向转发，保持全部 MCP 协议能力与通知原样通过。
+  2. **`McpServer::Http(cfg)`（Streamable HTTP）**：使用 `rmcp` 的 `StreamableHttpClientTransport` 连接本地 `cfg.url`（附带 `cfg.headers`），将 `yamux` 流封装为 `rmcp::transport::AsyncRwTransport`，在两条 `Transport` 之间直接双向转发 `ClientJsonRpcMessage` 与 `ServerJsonRpcMessage`。
+  3. **`McpServer::Sse(cfg)`（旧版 HTTP+SSE）**：使用 `reqwest` 与 `sse-stream` 建立到 `cfg.url` 的 SSE 连接（附带 `cfg.headers`），读取首个 `endpoint` 事件取得 POST 地址，随后并发将 `yamux` 流中的 JSON-RPC 行通过 HTTP POST 发送至该地址，并将 SSE `message` 事件负载按行写回 `yamux` 流。
+- **`hand` 自身 MCP 服务条目（`mcp_left.rs`）**：在 `yamux` 流上直接运行基于 `rmcp` 的 `LeftHandMcpServer`，提供 `list_tools` 工具；被调用时通过 `rmcp::serve_client` 并发向当前会话的全部宿主 `mcpServers`（支持 `stdio`、Streamable HTTP 与旧版 HTTP+SSE）发起 `tools/list`，按 `[<server_name>]` 分组汇总宿主服务器与自身服务器的全部工具名称及描述返回。
 
 ---
 
@@ -492,7 +497,8 @@ src/
 ├── acp.rs             # 统一 ACP NDJSON 代理（initialize 能力裁剪、session setup 的 mcpServers 注入与改写）
 ├── left.rs            # 左手主流程：面向 dyn Backend 编排 local / remote 模式、本地 Unix Domain Socket 监听与宿主 MCP 桥接
 ├── right.rs           # 右手主流程：yamux 服务端、control 握手、目标 Agent 管理与目标 Unix Domain Socket 监听
-├── mcp_right.rs       # 右手 rmcp 服务器：read / write / edit / grep / glob / bash 工具实现
+├── mcp_left.rs        # 左手 rmcp 服务器（remote 模式 list_tools 聚合）与共享工具列表格式化
+├── mcp_right.rs       # 右手 rmcp 服务器：read / write / edit / grep / glob / bash / list_tools 工具实现
 └── mcp_bridge.rs      # mcp-bridge 子命令：stdio <-> Unix Domain Socket 全双工转发
 ```
 

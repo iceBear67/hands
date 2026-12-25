@@ -683,6 +683,14 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
     assert_eq!(servers[0]["name"], json!("existing_local"));
     assert_eq!(servers[1]["name"], json!("remote_tools"));
 
+    let sp = &sess_resp["result"]["systemPrompt"];
+    assert_eq!(sp["mode"], json!("append"));
+    let sp_text = sp["content"][0]["text"].as_str().unwrap();
+    assert!(sp_text.contains("- remote_tools\n"), "sp_text={sp_text}");
+    assert!(!sp_text.contains("- existing_local\n"), "sp_text={sp_text}");
+    assert!(sp_text.contains("list_tools"), "sp_text={sp_text}");
+    assert!(sp_text.contains("`remote_tools`"), "sp_text={sp_text}");
+
     // Verify provisioned right-hand binary exists in remote_cache
     let entries: Vec<_> = std::fs::read_dir(&remote_cache)
         .unwrap()
@@ -692,7 +700,7 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
     let provisioned_path = entries[0].path();
     let provisioned_ino = std::fs::metadata(&provisioned_path).unwrap().ino();
 
-    // 3. Exercise all 6 right-hand MCP tools end-to-end through mcp-bridge -> UDS -> yamux -> SSH -> hand right
+    // 3. Exercise all 6 right-hand MCP tools + list_tools end-to-end through mcp-bridge -> UDS -> yamux -> SSH -> hand right
     send_json_line(
         &mut stdin,
         &json!({
@@ -710,7 +718,8 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
                     { "name": "grep", "arguments": { "pattern": "NEEDLE", "case_insensitive": true } },
                     { "name": "glob", "arguments": { "pattern": "**/*.txt" } },
                     { "name": "bash", "arguments": { "command": "pwd && echo ok_bash" } },
-                    { "name": "bash", "arguments": { "command": "sleep 5", "timeout_secs": 1 } }
+                    { "name": "bash", "arguments": { "command": "sleep 5", "timeout_secs": 1 } },
+                    { "name": "list_tools", "arguments": {} }
                 ]
             }
         }),
@@ -721,7 +730,10 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
         .as_array()
         .unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tool_names, vec!["read", "write", "edit", "grep", "glob", "bash"]);
+    assert_eq!(
+        tool_names,
+        vec!["read", "write", "edit", "grep", "glob", "bash", "list_tools"]
+    );
 
     let calls = mcp_resp["result"]["calls"].as_array().unwrap();
     // write
@@ -761,6 +773,21 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
             .unwrap()
             .contains("timed out")
     );
+    // list_tools returns all enabled tools grouped under server_name
+    assert_eq!(calls[9]["result"]["isError"], json!(false));
+    let list_text = calls[9]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(list_text.starts_with("[remote_tools]\n"), "list_text={list_text}");
+    for expected in [
+        "- read: ",
+        "- write: ",
+        "- edit: ",
+        "- grep: ",
+        "- glob: ",
+        "- bash: ",
+        "- list_tools: ",
+    ] {
+        assert!(list_text.contains(expected), "missing `{expected}` in:\n{list_text}");
+    }
 
     // 4. Close client stdin -> clean exit & socket cleanup
     drop(stdin);
@@ -951,12 +978,29 @@ STATIC_VAR = "remote_static_val"
         json!(std::fs::canonicalize(&remote_workspace).unwrap().to_str().unwrap())
     );
     let rewritten = sess_resp["result"]["mcpServers"].as_array().unwrap();
-    assert_eq!(rewritten.len(), 3);
-    for (srv, expected_name) in rewritten.iter().zip(["host_stdio", "host_http", "host_sse"]) {
+    assert_eq!(rewritten.len(), 4);
+    for (srv, expected_name) in rewritten
+        .iter()
+        .zip(["host_stdio", "host_http", "host_sse", "remote"])
+    {
         assert_eq!(srv["name"], json!(expected_name));
         assert!(srv["command"].as_str().unwrap().contains("hand-"));
         assert_eq!(srv["args"][0], json!("mcp-bridge"));
         assert!(srv["args"][4].as_str().unwrap().starts_with("left:"));
+    }
+
+    let sp = &sess_resp["result"]["systemPrompt"];
+    assert_eq!(sp["mode"], json!("append"));
+    let sp_text = sp["content"][0]["text"].as_str().unwrap();
+    for expected in [
+        "- host_stdio\n",
+        "- host_http\n",
+        "- host_sse\n",
+        "- remote\n",
+        "list_tools",
+        "`remote`",
+    ] {
+        assert!(sp_text.contains(expected), "missing `{expected}` in:\n{sp_text}");
     }
 
     // 3. Call host stdio MCP server from remote agent through reverse yamux stream
@@ -1019,7 +1063,35 @@ STATIC_VAR = "remote_static_val"
         json!("hello-sse-bb-hands")
     );
 
-    // 6. Verify session/resume also rewrites cwd and mcpServers
+    // 5b. Call list_tools on the injected `remote` MCP server to aggregate all bridged host servers
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote",
+                "calls": [{ "name": "list_tools", "arguments": {} }]
+            }
+        }),
+    )
+    .await;
+    let list_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(list_resp["result"]["calls"][0]["result"]["isError"], json!(false));
+    let list_text = list_resp["result"]["calls"][0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "[host_stdio]\n- host_stdio_echo: Echo message with MCP_CUSTOM_ENV",
+        "[host_http]\n- host_http_add: Add two integers on host HTTP MCP server",
+        "[host_sse]\n- host_sse_greet: Greet via legacy SSE",
+        "[remote]\n- list_tools: ",
+    ] {
+        assert!(list_text.contains(expected), "missing `{expected}` in:\n{list_text}");
+    }
+
+    // 6. Verify session/resume also rewrites cwd, mcpServers, and scopes list_tools to the resumed session
     send_json_line(
         &mut stdin,
         &json!({
@@ -1046,8 +1118,46 @@ STATIC_VAR = "remote_static_val"
         resume_resp["result"]["receivedCwd"],
         json!(std::fs::canonicalize(&remote_workspace).unwrap().to_str().unwrap())
     );
-    assert_eq!(resume_resp["result"]["mcpServers"][0]["name"], json!("host_stdio_2"));
-    assert_eq!(resume_resp["result"]["mcpServers"][0]["args"][0], json!("mcp-bridge"));
+    let resume_servers = resume_resp["result"]["mcpServers"].as_array().unwrap();
+    assert_eq!(resume_servers.len(), 2);
+    assert_eq!(resume_servers[0]["name"], json!("host_stdio_2"));
+    assert_eq!(resume_servers[0]["args"][0], json!("mcp-bridge"));
+    assert_eq!(resume_servers[1]["name"], json!("remote"));
+    assert_eq!(resume_servers[1]["args"][0], json!("mcp-bridge"));
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote",
+                "calls": [{ "name": "list_tools", "arguments": {} }]
+            }
+        }),
+    )
+    .await;
+    let resume_list_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        resume_list_resp["result"]["calls"][0]["result"]["isError"],
+        json!(false)
+    );
+    let resume_list_text = resume_list_resp["result"]["calls"][0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        resume_list_text.contains("[host_stdio_2]\n- host_stdio_echo:"),
+        "resume_list_text={resume_list_text}"
+    );
+    assert!(
+        resume_list_text.contains("[remote]\n- list_tools:"),
+        "resume_list_text={resume_list_text}"
+    );
+    assert!(
+        !resume_list_text.contains("[host_http]") && !resume_list_text.contains("[host_sse]"),
+        "resumed session list_tools leaked previous session servers:\n{resume_list_text}"
+    );
 
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
@@ -1351,7 +1461,7 @@ tools = ["read", "bash"]
     assert_eq!(caps["fs"]["writeTextFile"], json!(true));
     assert_eq!(caps["terminal"], json!(true));
 
-    // 2. session/new + verify only `read` and `bash` are listed, and calling disabled `write` fails
+    // 2. session/new + verify only `read`, `bash`, and built-in `list_tools` are listed, and calling disabled `write` fails
     send_json_line(
         &mut stdin,
         &json!({
@@ -1362,7 +1472,12 @@ tools = ["read", "bash"]
         }),
     )
     .await;
-    let _ = recv_json_line(&mut stdout).await;
+    let sess_resp = recv_json_line(&mut stdout).await;
+    let sp_text = sess_resp["result"]["systemPrompt"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(sp_text.contains("- limited\n"), "sp_text={sp_text}");
+    assert!(sp_text.contains("list_tools"), "sp_text={sp_text}");
 
     send_json_line(
         &mut stdin,
@@ -1374,7 +1489,8 @@ tools = ["read", "bash"]
                 "server": "limited",
                 "calls": [
                     { "name": "bash", "arguments": { "command": "echo agent_auth_ok" } },
-                    { "name": "write", "arguments": { "path": "nope.txt", "content": "x" } }
+                    { "name": "write", "arguments": { "path": "nope.txt", "content": "x" } },
+                    { "name": "list_tools", "arguments": {} }
                 ]
             }
         }),
@@ -1385,7 +1501,7 @@ tools = ["read", "bash"]
         .as_array()
         .unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["read", "bash"]);
+    assert_eq!(names, vec!["read", "bash", "list_tools"]);
 
     let calls = mcp_resp["result"]["calls"].as_array().unwrap();
     assert!(
@@ -1398,6 +1514,16 @@ tools = ["read", "bash"]
         calls[1].get("error").is_some(),
         "disabled tool `write` should return JSON-RPC error, got: {}",
         calls[1]
+    );
+    assert_eq!(calls[2]["result"]["isError"], json!(false));
+    let limited_list = calls[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(limited_list.starts_with("[limited]\n"), "limited_list={limited_list}");
+    assert!(limited_list.contains("- read: "), "limited_list={limited_list}");
+    assert!(limited_list.contains("- bash: "), "limited_list={limited_list}");
+    assert!(limited_list.contains("- list_tools: "), "limited_list={limited_list}");
+    assert!(
+        !limited_list.contains("- write:") && !limited_list.contains("- edit:"),
+        "disabled tools appeared in list_tools:\n{limited_list}"
     );
 
     drop(stdin);
@@ -1515,6 +1641,8 @@ args = ["-u", "{}"]
     // Symlink filename is preserved rather than replaced by underlying target name
     assert_eq!(entries[1], ("file".to_string(), alias_link.to_string_lossy().to_string()));
     assert_eq!(entries[2], ("directory".to_string(), bundle_dir.to_string_lossy().to_string()));
+    assert!(prompt_text.contains("- remote\n"), "prompt_text={prompt_text}");
+    assert!(prompt_text.contains("list_tools"), "prompt_text={prompt_text}");
 
     // Verify no /tmp/bb-hands-attach-<left_pid>-* directory was created in local mode
     let attach_prefix = format!("bb-hands-attach-{left_pid}-");
@@ -2418,4 +2546,186 @@ command = "true"
         stderr.contains("timed out"),
         "expected ConnectTimeout error message on stderr, got: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn test_remote_mode_list_tools_empty_and_name_collision() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("remote_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let host_stdio_script = work.path().join("host_stdio_mcp.py");
+    std::fs::write(&host_stdio_script, HOST_STDIO_MCP_SCRIPT).unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    let profile_path = work.path().join("remote-list-tools.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "remote"
+
+[provision]
+remote_cache_dir = "{}"
+
+[backend]
+type = "ssh"
+target = "testbox"
+ssh_config = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+"#,
+            remote_cache.display(),
+            ssh_cfg.display(),
+            agent_script.display(),
+            remote_workspace.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args(["left", "--profile", profile_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left (remote list_tools edge cases)");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Empty mcpServers + existing override systemPrompt
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": {
+                "cwd": "/ignored",
+                "mcpServers": [],
+                "systemPrompt": {
+                    "mode": "override",
+                    "content": [{ "type": "text", "text": "custom system prompt" }]
+                }
+            }
+        }),
+    )
+    .await;
+    let empty_sess = recv_json_line(&mut stdout).await;
+    let empty_servers = empty_sess["result"]["mcpServers"].as_array().unwrap();
+    assert_eq!(empty_servers.len(), 1);
+    assert_eq!(empty_servers[0]["name"], json!("remote"));
+
+    let empty_sp = &empty_sess["result"]["systemPrompt"];
+    assert_eq!(empty_sp["mode"], json!("override"));
+    let empty_blocks = empty_sp["content"].as_array().unwrap();
+    assert_eq!(empty_blocks.len(), 2);
+    assert_eq!(empty_blocks[0]["text"], json!("custom system prompt"));
+    let appended = empty_blocks[1]["text"].as_str().unwrap();
+    assert!(appended.contains("- remote\n"), "appended={appended}");
+    assert!(appended.contains("`remote`"), "appended={appended}");
+    assert!(appended.contains("list_tools"), "appended={appended}");
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote",
+                "calls": [{ "name": "list_tools", "arguments": {} }]
+            }
+        }),
+    )
+    .await;
+    let empty_list = recv_json_line(&mut stdout).await;
+    assert_eq!(empty_list["result"]["calls"][0]["result"]["isError"], json!(false));
+    let empty_list_text = empty_list["result"]["calls"][0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        empty_list_text.starts_with("[remote]\n- list_tools:"),
+        "empty_list_text={empty_list_text}"
+    );
+
+    // 2. Host MCP server already named "remote" -> hand MCP server disambiguates to "remote-1"
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/load",
+            "params": {
+                "sessionId": "s-collision",
+                "cwd": "/ignored",
+                "mcpServers": [
+                    {
+                        "name": "remote",
+                        "command": "python3",
+                        "args": ["-u", host_stdio_script.to_str().unwrap()],
+                        "env": []
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    let coll_sess = recv_json_line(&mut stdout).await;
+    let coll_servers = coll_sess["result"]["mcpServers"].as_array().unwrap();
+    assert_eq!(coll_servers.len(), 2);
+    assert_eq!(coll_servers[0]["name"], json!("remote"));
+    assert_eq!(coll_servers[1]["name"], json!("remote-1"));
+
+    let coll_sp_text = coll_sess["result"]["systemPrompt"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(coll_sp_text.contains("- remote\n"), "coll_sp_text={coll_sp_text}");
+    assert!(coll_sp_text.contains("- remote-1\n"), "coll_sp_text={coll_sp_text}");
+    assert!(coll_sp_text.contains("`remote-1`"), "coll_sp_text={coll_sp_text}");
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote-1",
+                "calls": [{ "name": "list_tools", "arguments": {} }]
+            }
+        }),
+    )
+    .await;
+    let coll_list = recv_json_line(&mut stdout).await;
+    assert_eq!(coll_list["result"]["calls"][0]["result"]["isError"], json!(false));
+    let coll_list_text = coll_list["result"]["calls"][0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        coll_list_text.contains("[remote]\n- host_stdio_echo:"),
+        "coll_list_text={coll_list_text}"
+    );
+    assert!(
+        coll_list_text.contains("[remote-1]\n- list_tools:"),
+        "coll_list_text={coll_list_text}"
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left did not exit")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
 }

@@ -17,15 +17,16 @@ use rmcp::transport::streamable_http_client::{
 };
 use rmcp::transport::Transport;
 use sse_stream::SseByteStream;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional};
 use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use yamux::Mode as YamuxMode;
 
-use crate::acp::{AcpProxyExit, AcpProxyMode, LeftMcpRegistry, run_acp_proxy};
+use crate::acp::{AcpProxyExit, AcpProxyMode, LeftMcpEntry, LeftMcpRegistry, run_acp_proxy};
 use crate::backend::{ResolvedAttachment, connect_backend, ensure_right_hand};
 use crate::config::{LeftArgs, Mode, load_left_config};
+use crate::mcp_left::{self, LeftHandMcpServer};
 use crate::mux::{
     ControlResponse, InitRequest, MuxOpener, MuxStream, StreamHeader, read_json_line,
     read_line_unbuffered, start_mux, write_json_line,
@@ -86,7 +87,7 @@ fn spawn_left_uds_router(listener: UnixListener, opener: MuxOpener) {
     });
 }
 
-fn parse_headers(headers: &[HttpHeader]) -> Result<HashMap<HeaderName, HeaderValue>> {
+pub(crate) fn parse_headers(headers: &[HttpHeader]) -> Result<HashMap<HeaderName, HeaderValue>> {
     let mut map = HashMap::with_capacity(headers.len());
     for h in headers {
         let name = HeaderName::from_str(&h.name)
@@ -170,7 +171,10 @@ async fn bridge_host_mcp_http(cfg: McpServerHttp, stream: MuxStream) -> Result<(
     Ok(())
 }
 
-async fn bridge_host_mcp_sse(cfg: McpServerSse, stream: MuxStream) -> Result<()> {
+pub(crate) async fn bridge_host_mcp_sse<S>(cfg: McpServerSse, stream: S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let headers = parse_headers(&cfg.headers)?;
     let client = reqwest::Client::new();
 
@@ -285,16 +289,25 @@ async fn handle_host_mcp_stream(registry: LeftMcpRegistry, mut stream: MuxStream
         return;
     };
 
-    let Some(server) = registry.get(&route) else {
+    let Some(entry) = registry.get(&route) else {
         tracing::error!(route = %route, "unknown host MCP route requested by right hand");
         return;
     };
 
-    let result = match server {
-        McpServer::Stdio(cfg) => bridge_host_mcp_stdio(cfg, stream).await,
-        McpServer::Http(cfg) => bridge_host_mcp_http(cfg, stream).await,
-        McpServer::Sse(cfg) => bridge_host_mcp_sse(cfg, stream).await,
-        other => Err(anyhow!("unsupported host MCP server transport: {other:?}")),
+    let result = match entry {
+        LeftMcpEntry::Host(server) => match server {
+            McpServer::Stdio(cfg) => bridge_host_mcp_stdio(cfg, stream).await,
+            McpServer::Http(cfg) => bridge_host_mcp_http(cfg, stream).await,
+            McpServer::Sse(cfg) => bridge_host_mcp_sse(cfg, stream).await,
+            other => Err(anyhow!("unsupported host MCP server transport: {other:?}")),
+        },
+        LeftMcpEntry::Hand {
+            server_name,
+            host_servers,
+        } => {
+            let server = LeftHandMcpServer::new(server_name, host_servers);
+            mcp_left::serve_stream(server, stream).await
+        }
     };
 
     if let Err(err) = result {
@@ -444,6 +457,7 @@ pub async fn run(args: LeftArgs) -> Result<()> {
 
     let init_req = match cfg.mode {
         Mode::Local => InitRequest::Local {
+            server_name: cfg.remote_mcp.server_name.clone(),
             remote_cwd: cfg.agent.cwd.clone(),
             tools: cfg.remote_mcp.tools.clone(),
             shell: cfg.remote_mcp.shell.clone(),
@@ -592,6 +606,7 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                     remote_bin: PathBuf::from(init_resp.remote_bin),
                     remote_socket,
                     target_cwd,
+                    hand_server_name: cfg.remote_mcp.server_name,
                     registry,
                 },
             );
