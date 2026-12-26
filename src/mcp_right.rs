@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -27,7 +28,7 @@ use crate::mux::MuxStream;
 #[derive(Debug, Clone)]
 pub struct RightMcpServer {
     server_name: String,
-    root_cwd: PathBuf,
+    root_cwd: Arc<RwLock<PathBuf>>,
     shell: Vec<String>,
     enabled_tools: HashSet<String>,
 }
@@ -97,7 +98,22 @@ struct BashArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct SetCwdArgs {
+    /// New working directory path (absolute, ~-prefixed, or relative to the current working directory)
+    path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ListToolsArgs {}
+
+fn resolve_path_from(base: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
 
 impl RightMcpServer {
     pub fn new(
@@ -108,19 +124,21 @@ impl RightMcpServer {
     ) -> Self {
         Self {
             server_name,
-            root_cwd,
+            root_cwd: Arc::new(RwLock::new(root_cwd)),
             shell,
             enabled_tools: tools.into_iter().collect(),
         }
     }
 
+    fn current_cwd(&self) -> PathBuf {
+        self.root_cwd
+            .read()
+            .expect("RightMcpServer root_cwd lock poisoned")
+            .clone()
+    }
+
     fn resolve_path(&self, raw: &str) -> PathBuf {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            self.root_cwd.join(p)
-        }
+        resolve_path_from(&self.current_cwd(), raw)
     }
 
     fn build_tool_list(&self) -> Vec<Tool> {
@@ -165,6 +183,13 @@ impl RightMcpServer {
                 "bash",
                 "Execute a command in the target environment shell",
                 schema_for_type::<BashArgs>(),
+            ));
+        }
+        if self.enabled_tools.contains("set_cwd") {
+            tools.push(Tool::new(
+                "set_cwd",
+                "Change the working directory for subsequent remote file and shell tool calls",
+                schema_for_type::<SetCwdArgs>(),
             ));
         }
         tools.push(Tool::new(
@@ -261,16 +286,16 @@ impl RightMcpServer {
     }
 
     async fn exec_grep(&self, args: GrepArgs) -> Result<String> {
+        let root_cwd = self.current_cwd();
         let target = args
             .path
             .as_deref()
-            .map(|p| self.resolve_path(p))
-            .unwrap_or_else(|| self.root_cwd.clone());
+            .map(|p| resolve_path_from(&root_cwd, p))
+            .unwrap_or_else(|| root_cwd.clone());
         let max_results = args.max_results.unwrap_or(200);
         let case_insensitive = args.case_insensitive.unwrap_or(false);
         let pattern = args.pattern;
         let glob_filter = args.glob;
-        let root_cwd = self.root_cwd.clone();
 
         tokio::task::spawn_blocking(move || -> Result<String> {
             let matcher = RegexMatcherBuilder::new()
@@ -360,14 +385,14 @@ impl RightMcpServer {
     }
 
     async fn exec_glob(&self, args: GlobArgs) -> Result<String> {
+        let root_cwd = self.current_cwd();
         let base = args
             .path
             .as_deref()
-            .map(|p| self.resolve_path(p))
-            .unwrap_or_else(|| self.root_cwd.clone());
+            .map(|p| resolve_path_from(&root_cwd, p))
+            .unwrap_or_else(|| root_cwd.clone());
         let max_results = args.max_results.unwrap_or(500);
         let pattern = args.pattern;
-        let root_cwd = self.root_cwd.clone();
 
         tokio::task::spawn_blocking(move || -> Result<String> {
             let mut ob = OverrideBuilder::new(&base);
@@ -418,11 +443,12 @@ impl RightMcpServer {
     }
 
     async fn exec_bash(&self, args: BashArgs) -> Result<String> {
+        let root_cwd = self.current_cwd();
         let cwd = args
             .cwd
             .as_deref()
-            .map(|p| self.resolve_path(p))
-            .unwrap_or_else(|| self.root_cwd.clone());
+            .map(|p| resolve_path_from(&root_cwd, p))
+            .unwrap_or(root_cwd);
         let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(120).max(1));
 
         let (prog, rest) = self
@@ -507,6 +533,46 @@ impl RightMcpServer {
         }
         Ok(text)
     }
+
+    async fn exec_set_cwd(&self, args: SetCwdArgs) -> Result<String> {
+        if args.path.trim().is_empty() {
+            return Err(anyhow!("path must not be empty"));
+        }
+
+        let expanded = if args.path == "~" {
+            dirs::home_dir().ok_or_else(|| anyhow!("HOME directory is not available"))?
+        } else if let Some(rest) = args.path.strip_prefix("~/") {
+            dirs::home_dir()
+                .ok_or_else(|| anyhow!("HOME directory is not available"))?
+                .join(rest)
+        } else {
+            PathBuf::from(&args.path)
+        };
+
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.current_cwd().join(expanded)
+        };
+
+        let meta = tokio::fs::metadata(&candidate)
+            .await
+            .with_context(|| format!("failed to access directory `{}`", candidate.display()))?;
+        if !meta.is_dir() {
+            return Err(anyhow!("path `{}` is not a directory", candidate.display()));
+        }
+
+        let canonical = tokio::fs::canonicalize(&candidate).await.with_context(|| {
+            format!("failed to canonicalize directory `{}`", candidate.display())
+        })?;
+
+        *self
+            .root_cwd
+            .write()
+            .expect("RightMcpServer root_cwd lock poisoned") = canonical.clone();
+
+        Ok(format!("working directory set to {}", canonical.display()))
+    }
 }
 
 fn parse_tool_args<T: for<'de> Deserialize<'de>>(
@@ -568,6 +634,9 @@ impl ServerHandler for RightMcpServer {
             "grep" => ok_or_tool_error(self.exec_grep(parse_tool_args(request.arguments)?).await),
             "glob" => ok_or_tool_error(self.exec_glob(parse_tool_args(request.arguments)?).await),
             "bash" => ok_or_tool_error(self.exec_bash(parse_tool_args(request.arguments)?).await),
+            "set_cwd" => {
+                ok_or_tool_error(self.exec_set_cwd(parse_tool_args(request.arguments)?).await)
+            }
             _ => {
                 return Err(McpError::invalid_params(
                     format!("unknown tool `{name}`"),
