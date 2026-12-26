@@ -2729,3 +2729,378 @@ cwd = "{}"
         .expect("wait hand left");
     assert!(status.success(), "hand left exited with {status}");
 }
+
+#[tokio::test]
+async fn test_local_mode_set_cwd_updates_all_right_mcp_tools_and_validates_errors() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+
+    let initial_dir = work.path().join("initial-dir");
+    let spaced_dir = work.path().join("dir with space");
+    let nested_dir = spaced_dir.join("nested");
+    let sibling_dir = spaced_dir.join("sibling");
+    let target_dir = work.path().join("target-dir");
+    let symlink_dir = work.path().join("link-to-target");
+
+    std::fs::create_dir_all(&initial_dir).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::os::unix::fs::symlink(&target_dir, &symlink_dir).unwrap();
+
+    // Seed a distinct file in initial_dir so grep/glob verify we switched away from it
+    std::fs::write(initial_dir.join("old.txt"), "initial_only_marker\n").unwrap();
+
+    let canonical_spaced = std::fs::canonicalize(&spaced_dir).unwrap();
+    let canonical_nested = std::fs::canonicalize(&nested_dir).unwrap();
+    let canonical_sibling = std::fs::canonicalize(&sibling_dir).unwrap();
+    let canonical_target = std::fs::canonicalize(&target_dir).unwrap();
+    let canonical_home = std::fs::canonicalize(std::env::var("HOME").expect("HOME env")).unwrap();
+
+    let agent_script = work.path().join("acp_agent.py");
+    std::fs::write(&agent_script, ACP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = work.path().join("ssh_config");
+    sshd.write_ssh_config(&ssh_cfg, "");
+
+    // Profile omits [remote_mcp].tools to verify default_tools() includes set_cwd
+    let profile_path = work.path().join("local-set-cwd.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "remote"
+shell = ["/bin/sh", "-c"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            initial_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "ssh://testbox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left for set_cwd test");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/local/ignored", "mcpServers": [] }
+        }),
+    )
+    .await;
+    let _sess_resp = recv_json_line(&mut stdout).await;
+
+    // 1. Verify default tools include set_cwd, exercise path forms, all tools, and error handling
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote",
+                "calls": [
+                    { "name": "list_tools", "arguments": {} },
+                    { "name": "set_cwd", "arguments": { "path": spaced_dir.to_str().unwrap() } },
+                    { "name": "set_cwd", "arguments": { "path": "nested" } },
+                    { "name": "set_cwd", "arguments": { "path": "../sibling" } },
+                    { "name": "set_cwd", "arguments": { "path": symlink_dir.to_str().unwrap() } },
+                    { "name": "set_cwd", "arguments": { "path": "~" } },
+                    { "name": "set_cwd", "arguments": { "path": "~/." } },
+                    { "name": "set_cwd", "arguments": { "path": target_dir.to_str().unwrap() } },
+                    { "name": "write", "arguments": { "path": "note.txt", "content": "before_token\n" } },
+                    { "name": "edit", "arguments": { "path": "note.txt", "old_string": "before_token", "new_string": "after_token" } },
+                    { "name": "read", "arguments": { "path": "note.txt" } },
+                    { "name": "grep", "arguments": { "pattern": "token" } },
+                    { "name": "glob", "arguments": { "pattern": "*.txt" } },
+                    { "name": "bash", "arguments": { "command": "pwd" } },
+                    { "name": "set_cwd", "arguments": { "path": "" } },
+                    { "name": "set_cwd", "arguments": { "path": "   " } },
+                    { "name": "set_cwd", "arguments": { "path": "missing-dir" } },
+                    { "name": "set_cwd", "arguments": { "path": "note.txt" } },
+                    { "name": "bash", "arguments": { "command": "pwd" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    let resp = recv_json_line(&mut stdout).await;
+
+    let tools = resp["result"]["tools"]["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "read",
+            "write",
+            "edit",
+            "grep",
+            "glob",
+            "bash",
+            "set_cwd",
+            "list_tools"
+        ]
+    );
+
+    let calls = resp["result"]["calls"].as_array().unwrap();
+    let text_at = |idx: usize| calls[idx]["result"]["content"][0]["text"].as_str().unwrap();
+
+    // list_tools includes set_cwd
+    assert_eq!(calls[0]["result"]["isError"], json!(false));
+    assert!(
+        text_at(0).contains("- set_cwd: "),
+        "list_tools missing set_cwd: {}",
+        text_at(0)
+    );
+
+    // Absolute path with spaces
+    assert_eq!(calls[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(1),
+        format!("working directory set to {}", canonical_spaced.display())
+    );
+
+    // Relative child directory
+    assert_eq!(calls[2]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(2),
+        format!("working directory set to {}", canonical_nested.display())
+    );
+
+    // Relative parent traversal
+    assert_eq!(calls[3]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(3),
+        format!("working directory set to {}", canonical_sibling.display())
+    );
+
+    // Symlink resolves to canonical target directory
+    assert_eq!(calls[4]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(4),
+        format!("working directory set to {}", canonical_target.display())
+    );
+
+    // ~ and ~/. expand to HOME
+    assert_eq!(calls[5]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(5),
+        format!("working directory set to {}", canonical_home.display())
+    );
+    assert_eq!(calls[6]["result"]["isError"], json!(false));
+    assert_eq!(
+        text_at(6),
+        format!("working directory set to {}", canonical_home.display())
+    );
+
+    // Switch back to target_dir and verify write/edit/read/grep/glob/bash
+    assert_eq!(calls[7]["result"]["isError"], json!(false));
+    assert_eq!(calls[8]["result"]["isError"], json!(false));
+    assert_eq!(calls[9]["result"]["isError"], json!(false));
+    assert_eq!(calls[10]["result"]["isError"], json!(false));
+    assert_eq!(text_at(10), "1\tafter_token\n");
+    assert_eq!(
+        std::fs::read_to_string(target_dir.join("note.txt")).unwrap(),
+        "after_token\n"
+    );
+
+    assert_eq!(calls[11]["result"]["isError"], json!(false));
+    assert_eq!(text_at(11), "note.txt:1:after_token");
+
+    assert_eq!(calls[12]["result"]["isError"], json!(false));
+    assert_eq!(text_at(12), "note.txt");
+
+    assert_eq!(calls[13]["result"]["isError"], json!(false));
+    assert!(
+        text_at(13).contains(&canonical_target.display().to_string()),
+        "bash pwd mismatch: {}",
+        text_at(13)
+    );
+
+    // Invalid set_cwd inputs fail fast without mutating cwd
+    for idx in [14usize, 15, 16, 17] {
+        assert_eq!(
+            calls[idx]["result"]["isError"],
+            json!(true),
+            "expected error for call {idx}: {}",
+            calls[idx]
+        );
+    }
+    assert!(text_at(17).contains("not a directory"), "text={}", text_at(17));
+
+    assert_eq!(calls[18]["result"]["isError"], json!(false));
+    assert!(
+        text_at(18).contains(&canonical_target.display().to_string()),
+        "cwd changed after failed set_cwd calls: {}",
+        text_at(18)
+    );
+
+    // 2. Verify updated cwd persists across a brand-new mcp-bridge / McpRight stream
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "remote",
+                "calls": [
+                    { "name": "bash", "arguments": { "command": "pwd" } },
+                    { "name": "read", "arguments": { "path": "note.txt" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    let second_resp = recv_json_line(&mut stdout).await;
+    let second_calls = second_resp["result"]["calls"].as_array().unwrap();
+    assert_eq!(second_calls[0]["result"]["isError"], json!(false));
+    assert!(
+        second_calls[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&canonical_target.display().to_string()),
+        "cwd did not persist across mcp-bridge streams: {}",
+        second_calls[0]
+    );
+    assert_eq!(second_calls[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        second_calls[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        "1\tafter_token\n"
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left did not exit")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
+
+    // 3. Verify explicit [remote_mcp].tools allowlist without set_cwd rejects set_cwd
+    let restricted_profile = work.path().join("local-restricted-tools.toml");
+    std::fs::write(
+        &restricted_profile,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "restricted"
+tools = ["read", "bash"]
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            initial_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut restricted_child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            restricted_profile.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "ssh://testbox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn hand left for restricted tools test");
+
+    let mut r_stdin = restricted_child.stdin.take().unwrap();
+    let mut r_stdout = BufReader::new(restricted_child.stdout.take().unwrap());
+
+    send_json_line(
+        &mut r_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/local/ignored", "mcpServers": [] }
+        }),
+    )
+    .await;
+    let _ = recv_json_line(&mut r_stdout).await;
+
+    send_json_line(
+        &mut r_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "test/mcp_call",
+            "params": {
+                "server": "restricted",
+                "calls": [
+                    { "name": "set_cwd", "arguments": { "path": target_dir.to_str().unwrap() } }
+                ]
+            }
+        }),
+    )
+    .await;
+    let r_resp = recv_json_line(&mut r_stdout).await;
+    let r_tools: Vec<&str> = r_resp["result"]["tools"]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(r_tools, vec!["read", "bash", "list_tools"]);
+    assert!(
+        r_resp["result"]["calls"][0].get("error").is_some(),
+        "disabled set_cwd should return JSON-RPC error, got: {}",
+        r_resp["result"]["calls"][0]
+    );
+
+    drop(r_stdin);
+    let r_status = tokio::time::timeout(Duration::from_secs(10), restricted_child.wait())
+        .await
+        .expect("restricted hand left did not exit")
+        .expect("wait restricted hand left");
+    assert!(r_status.success(), "restricted hand left exited with {r_status}");
+}

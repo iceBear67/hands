@@ -12,7 +12,7 @@
 
 1. 左手按配置文件在本地启动 Agent（配合启动参数禁用 Agent 内置的本地文件读写与命令执行工具），并默认屏蔽 ACP `clientCapabilities.fs` 与 `clientCapabilities.terminal`。
 2. 收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留原有 `mcpServers`，追加指向右手 MCP 服务器（默认名称 `remote`）的条目，并在 `systemPrompt` 中追加该服务器名称与 `list_tools` 的使用说明。
-3. Agent 调用 `read`、`write`、`edit`、`grep`、`glob`、`bash`、`list_tools` 时，工具调用经由 SSH 与 `yamux` 隧道在目标环境中执行。
+3. Agent 调用 `read`、`write`、`edit`、`grep`、`glob`、`bash`、`set_cwd`、`list_tools` 时，工具调用经由 SSH 与 `yamux` 隧道在目标环境中执行。
 
 ### `mode = "remote"`（远程 Agent + 本地宿主 MCP）
 
@@ -55,7 +55,7 @@ env_passthrough = ["ANTHROPIC_API_KEY"]
 
 [remote_mcp]
 server_name = "remote"
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 将配置文件与 SSH 连接参数交给左手：
@@ -152,7 +152,7 @@ ANTHROPIC_BASE_URL = "https://api.example.com"
 [remote_mcp]
 server_name = "remote"
 shell = ["/bin/bash", "-c"]
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 ## 内置 MCP 工具
@@ -167,6 +167,7 @@ tools = ["read", "write", "edit", "grep", "glob", "bash"]
 | `grep` | `pattern`, `path?`, `glob?`, `case_insensitive?`, `max_results?` | 正则检索文本，遵循 `.gitignore`，跳过 `.git` 目录与二进制文件 |
 | `glob` | `pattern`, `path?`, `max_results?` | 按通配规则列出文件路径，遵循 `.gitignore` 并跳过 `.git` 目录 |
 | `bash` | `command`, `cwd?`, `timeout_secs?` | 在独立进程组中执行命令，返回退出码、标准输出与标准错误，超时后终止整组进程 |
+| `set_cwd` | `path` | 切换后续右手文件与命令工具的默认工作目录（支持绝对路径、`~`/`~/...` 及相对当前工作目录的路径；目标必须为已存在的目录） |
 | `list_tools` | 无 | 按 MCP 服务器分组列出当前会话中由 `hand` 注入及桥接的全部工具名称与描述 |
 
 ## 跨平台部署

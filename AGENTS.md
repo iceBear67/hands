@@ -12,7 +12,7 @@
 
 支持两种运行模式（由 profile 文件中的 `mode` 字段指定）：
 
-- `mode = "local"`：Agent 在本地运行，左手通过注入 `hand mcp-bridge` 将右手内置的 `rmcp` 工具（`read`、`write`、`edit`、`grep`、`glob`、`bash`）提供给本地 Agent。
+- `mode = "local"`：Agent 在本地运行，左手通过注入 `hand mcp-bridge` 将右手内置的 `rmcp` 工具（`read`、`write`、`edit`、`grep`、`glob`、`bash`、`set_cwd`）提供给本地 Agent。
 - `mode = "remote"`：Agent 在对端运行，左手改写会话建立请求中的 `cwd` 与宿主 `mcpServers`（支持 `stdio`、Streamable HTTP、旧版 HTTP+SSE），经反向 `yamux` 流将对端工具调用转发回本地左手执行。
 
 ## 代码结构
@@ -33,7 +33,7 @@ src/
 ├── acp.rs                              # ACP NDJSON 代理（initialize 能力裁剪、会话建立请求改写与附件说明注入）
 ├── left.rs                             # 左手主流程、本地 Unix Domain Socket 路由与本地宿主 MCP 桥接（stdio / HTTP / SSE）
 ├── right.rs                            # 右手主流程、控制流握手、对端 Agent 进程组管理与对端 Unix Domain Socket 路由
-├── mcp_right.rs                        # 右手内置 rmcp 服务器（read / write / edit / grep / glob / bash）
+├── mcp_right.rs                        # 右手内置 rmcp 服务器（read / write / edit / grep / glob / bash / set_cwd / list_tools）
 └── mcp_bridge.rs                       # mcp-bridge 子命令（stdio 与 Unix Domain Socket 双向转发）
 tests/
 └── e2e_ssh.rs                          # 基于真实 sshd 与子进程的端到端集成测试

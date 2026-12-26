@@ -8,7 +8,7 @@ description: 在 bearbot 中通过 hands（hand）把远程 ACP agent 接入为�
 `hand` 是 bb-hands 的本地可执行文件：`hand left` 对外是 stdio ACP server，经 SSH 连到目标机、自动部署并启动 `hand right`，能：
 
 - `mode = "remote"`：把目标机上已有的 ACP agent（例如 Grok Build 的 `grok agent stdio`）接成 bearbot 的 ACP 后台子代理；目标 agent 直接操作目标机文件/命令，同时在 ACP `session/new` 里由 bearbot 声明的宿主工具会经反向 yamux 桥到目标机使用。
-- `mode = "local"`：在本地启动一个 ACP agent（如 `claude-code-acp`），把目标机的 `read / write / edit / grep / glob / bash` 通过 MCP 挂给它，适合「本地模型 agent + 临时操作远程服务器」。
+- `mode = "local"`：在本地启动一个 ACP agent（如 `claude-code-acp`），把目标机的 `read / write / edit / grep / glob / bash / set_cwd` 通过 MCP 挂给它，适合「本地模型 agent + 临时操作远程服务器」。
 
 本文件放到 bearbot 的 `.pi/skills/bearbot-hands/SKILL.md`；同名子代理定义放在 `.pi/agents/`。
 
@@ -123,7 +123,7 @@ args = ["--disallowedTools", "Read,Write,Edit,Bash,Glob,Grep"]
 [remote_mcp]
 server_name = "remote"
 shell = ["/bin/bash", "-c"]
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 也可以不建 bearbot 子代理，直接起 `hand left --profile <local-profile>` 接任意 ACP 客户端。注意 `mode=local` 要求本地有可执行的 ACP agent；local 模式的 `[agent].command` 是本地路径。右手内置 MCP 始终额外提供 `list_tools` 工具，并在 `systemPrompt` 中追加右手 MCP 名称与 `list_tools` 说明。

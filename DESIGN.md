@@ -59,7 +59,7 @@ flowchart LR
 
 | 角色 | 生效模式 | 对外提供的内容 | 实现方式 |
 | :--- | :--- | :--- | :--- |
-| 右手 MCP 服务器 | `local` 模式 | 目标环境的 `read`、`write`、`edit`、`grep`、`glob`、`bash` 与 `list_tools` 工具 | `rmcp` 服务器直接运行在 `yamux` 流之上 |
+| 右手 MCP 服务器 | `local` 模式 | 目标环境的 `read`、`write`、`edit`、`grep`、`glob`、`bash`、`set_cwd` 与 `list_tools` 工具 | `rmcp` 服务器直接运行在 `yamux` 流之上 |
 | 左手 MCP 服务器 | `remote` 模式 | 会话建立阶段记录的本地宿主 `mcpServers` 桥接，以及汇总宿主与自身工具的 `list_tools` | 宿主服务按传输类型桥接本地 `stdio` 子进程、Streamable HTTP 或 SSE；`list_tools` 由运行在 `yamux` 流之上的 `rmcp` 服务器提供 |
 
 最终提供给 Agent 的文件系统与命令行工具全部指向目标环境：在 `local` 模式下通过右手 MCP 服务器提供；在 `remote` 模式下由目标环境内的 Agent 直接执行，左手仅桥接宿主 MCP 服务器，不提供本地文件系统或本地命令行工具。
@@ -147,7 +147,7 @@ ANTHROPIC_BASE_URL = "https://api.example.com"
 [remote_mcp]
 server_name = "remote"                      # 注入到 mcpServers 的名称，默认 "remote"
 shell = ["/bin/bash", "-c"]                 # bash 工具使用的命令解释器，默认 ["/bin/bash", "-c"]
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 ### 2.3 典型使用场景配置示例
@@ -166,7 +166,7 @@ env_passthrough = ["ANTHROPIC_API_KEY"]
 
 [remote_mcp]
 server_name = "remote"
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 初始化脚本生成临时 SSH 配置后启动左手：
@@ -224,7 +224,7 @@ env_passthrough = ["ANTHROPIC_API_KEY"]
 [remote_mcp]
 server_name = "remote"
 shell = ["/bin/sh", "-c"]
-tools = ["read", "write", "edit", "grep", "glob", "bash"]
+tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
 ```
 
 接入任意运行中的开发容器：
@@ -456,6 +456,7 @@ pub struct InitResponse {
 | `grep` | `pattern`, `path?`, `glob?`, `case_insensitive?`, `max_results?` | 使用 `ignore` + `grep-searcher` + `grep-regex` 在目标环境内纯 Rust 搜索，自动遵循 `.gitignore` 并跳过二进制文件 |
 | `glob` | `pattern`, `path?`, `max_results?` | 使用 `ignore` 匹配并列出符合通配规则的文件路径 |
 | `bash` | `command`, `cwd?`, `timeout_secs?` | 使用配置的 `shell` 执行命令，在独立进程组（`process_group(0)`）中运行；捕获 `stdout`、`stderr` 与退出码，超时后向整个进程组发送终止信号 |
+| `set_cwd` | `path` | 校验目标目录存在后规范化路径并更新右手共享工作目录（支持绝对路径、`~`/`~/...` 与相对当前工作目录的路径），对同连接及后续 `mcp_right` 流均生效 |
 | `list_tools` | 无 | 始终启用；按 `[<server_name>]` 分组返回当前右手 MCP 服务器所有已启用工具的名称与描述 |
 
 ### 6.2 左手 MCP 桥接与 `list_tools` 服务（`left.rs` / `mcp_left.rs`）
@@ -498,7 +499,7 @@ src/
 ├── left.rs            # 左手主流程：面向 dyn Backend 编排 local / remote 模式、本地 Unix Domain Socket 监听与宿主 MCP 桥接
 ├── right.rs           # 右手主流程：yamux 服务端、control 握手、目标 Agent 管理与目标 Unix Domain Socket 监听
 ├── mcp_left.rs        # 左手 rmcp 服务器（remote 模式 list_tools 聚合）与共享工具列表格式化
-├── mcp_right.rs       # 右手 rmcp 服务器：read / write / edit / grep / glob / bash / list_tools 工具实现
+├── mcp_right.rs       # 右手 rmcp 服务器：read / write / edit / grep / glob / bash / set_cwd / list_tools 工具实现
 └── mcp_bridge.rs      # mcp-bridge 子命令：stdio <-> Unix Domain Socket 全双工转发
 ```
 

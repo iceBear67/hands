@@ -206,6 +206,7 @@ fn default_tools() -> Vec<String> {
         "grep".to_string(),
         "glob".to_string(),
         "bash".to_string(),
+        "set_cwd".to_string(),
     ]
 }
 
