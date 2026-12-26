@@ -109,6 +109,40 @@ pub struct ProfileFile {
     pub agent: AgentFile,
     #[serde(default)]
     pub remote_mcp: RemoteMcpFile,
+    #[serde(default)]
+    pub reconnect: ReconnectFile,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReconnectFile {
+    #[serde(default = "default_reconnect_max_attempts")]
+    pub max_attempts: usize,
+    #[serde(default = "default_reconnect_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    #[serde(default = "default_reconnect_max_delay_ms")]
+    pub max_delay_ms: u64,
+}
+
+impl Default for ReconnectFile {
+    fn default() -> Self {
+        Self {
+            max_attempts: default_reconnect_max_attempts(),
+            initial_delay_ms: default_reconnect_initial_delay_ms(),
+            max_delay_ms: default_reconnect_max_delay_ms(),
+        }
+    }
+}
+
+fn default_reconnect_max_attempts() -> usize {
+    3
+}
+
+fn default_reconnect_initial_delay_ms() -> u64 {
+    500
+}
+
+fn default_reconnect_max_delay_ms() -> u64 {
+    5000
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -224,7 +258,15 @@ pub struct LeftConfig {
     pub backend: BackendConfig,
     pub agent: AgentConfig,
     pub remote_mcp: RemoteMcpConfig,
+    pub reconnect: ReconnectConfig,
     pub attachments: Vec<AttachmentSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconnectConfig {
+    pub max_attempts: usize,
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -534,6 +576,15 @@ pub fn load_left_config(args: &LeftArgs) -> Result<LeftConfig> {
     if profile.remote_mcp.shell.is_empty() {
         bail!("[remote_mcp].shell cannot be empty");
     }
+    if profile.reconnect.max_attempts > 0
+        && profile.reconnect.max_delay_ms < profile.reconnect.initial_delay_ms
+    {
+        bail!(
+            "[reconnect].max_delay_ms ({}) must be >= initial_delay_ms ({})",
+            profile.reconnect.max_delay_ms,
+            profile.reconnect.initial_delay_ms
+        );
+    }
 
     let cwd = args.cwd.clone().or(profile.agent.cwd);
 
@@ -560,6 +611,11 @@ pub fn load_left_config(args: &LeftArgs) -> Result<LeftConfig> {
             server_name: profile.remote_mcp.server_name,
             shell: profile.remote_mcp.shell,
             tools: profile.remote_mcp.tools,
+        },
+        reconnect: ReconnectConfig {
+            max_attempts: profile.reconnect.max_attempts,
+            initial_delay_ms: profile.reconnect.initial_delay_ms,
+            max_delay_ms: profile.reconnect.max_delay_ms,
         },
         attachments,
     })

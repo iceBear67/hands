@@ -2,6 +2,7 @@ mod acp;
 mod backend;
 mod config;
 mod left;
+mod local_right;
 mod mcp_bridge;
 mod mcp_left;
 mod mcp_right;

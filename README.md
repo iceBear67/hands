@@ -153,7 +153,15 @@ ANTHROPIC_BASE_URL = "https://api.example.com"
 server_name = "remote"
 shell = ["/bin/bash", "-c"]
 tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
+
+# 可选：仅 local 模式生效，配置远端断链自动重连（max_attempts = 0 时关闭自动重连并立即中止）
+[reconnect]
+max_attempts = 3
+initial_delay_ms = 500
+max_delay_ms = 5000
 ```
+
+`mode = "local"` 初始握手成功后，若 SSH / 右手连接意外中断，左手会保持本地 Agent 与 `hand mcp-bridge` 连接不断开，按 `[reconnect]` 配置的指数退避策略自动重连并恢复通过 `set_cwd` 更新的工作目录；重连成功后，将断链错误与重试信息以 MCP `tools/call` 失败（`isError: true`）反馈给上级 Agent，由其决定重试；若全部重试均失败，则按原有行为终止本地 Agent 并以非零状态码退出。
 
 ## 内置 MCP 工具
 
