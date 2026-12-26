@@ -26,10 +26,11 @@ use yamux::Mode as YamuxMode;
 use crate::acp::{AcpProxyExit, AcpProxyMode, LeftMcpEntry, LeftMcpRegistry, run_acp_proxy};
 use crate::backend::{ResolvedAttachment, connect_backend, ensure_right_hand};
 use crate::config::{LeftArgs, Mode, load_left_config};
+use crate::local_right::{LocalRightSupervisor, spawn_local_mcp_uds_router};
 use crate::mcp_left::{self, LeftHandMcpServer};
 use crate::mux::{
-    ControlResponse, InitRequest, MuxOpener, MuxStream, StreamHeader, read_json_line,
-    read_line_unbuffered, start_mux, write_json_line,
+    ControlResponse, InitRequest, MuxStream, StreamHeader, read_json_line, start_mux,
+    write_json_line,
 };
 
 struct SocketGuard(PathBuf);
@@ -47,44 +48,6 @@ fn bind_private_socket(path: &Path) -> Result<(UnixListener, SocketGuard)> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
     Ok((listener, SocketGuard(path.to_path_buf())))
-}
-
-fn spawn_left_uds_router(listener: UnixListener, opener: MuxOpener) {
-    tokio::spawn(async move {
-        loop {
-            let (mut uds, _) = match listener.accept().await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    tracing::debug!("left UDS listener closed: {err}");
-                    break;
-                }
-            };
-            let opener = opener.clone();
-            tokio::spawn(async move {
-                let route_line = match read_line_unbuffered(&mut uds).await {
-                    Ok(line) => line,
-                    Err(err) => {
-                        tracing::error!("failed reading route from left UDS client: {err:#}");
-                        return;
-                    }
-                };
-                if route_line != "right" {
-                    tracing::error!("unexpected route `{route_line}` on left UDS (expected `right`)");
-                    return;
-                }
-                let mut mux_stream = match opener.open_stream(&StreamHeader::McpRight).await {
-                    Ok(s) => s,
-                    Err(err) => {
-                        tracing::error!("failed opening mcp_right yamux stream: {err:#}");
-                        return;
-                    }
-                };
-                if let Err(err) = copy_bidirectional(&mut uds, &mut mux_stream).await {
-                    tracing::debug!("mcp_right bridge ended: {err}");
-                }
-            });
-        }
-    });
 }
 
 pub(crate) fn parse_headers(headers: &[HttpHeader]) -> Result<HashMap<HeaderName, HeaderValue>> {
@@ -349,11 +312,30 @@ fn format_attached_files_prompt(attachments: &[ResolvedAttachment]) -> Option<St
     Some(text)
 }
 
-async fn drain_remote_stderr(stderr_task: tokio::task::JoinHandle<()>) {
+pub(crate) fn spawn_remote_stderr_forwarder(
+    stderr_reader: Box<dyn AsyncRead + Unpin + Send>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr_reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    eprintln!("[right] {trimmed}");
+                }
+            }
+        }
+    })
+}
+
+pub(crate) async fn drain_remote_stderr(stderr_task: tokio::task::JoinHandle<()>) {
     let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
 }
 
-async fn recv_right_closed(
+pub(crate) async fn recv_right_closed(
     right_closed: &mut oneshot::Receiver<anyhow::Error>,
     wait: Duration,
 ) -> Option<anyhow::Error> {
@@ -363,7 +345,7 @@ async fn recv_right_closed(
         .and_then(|r| r.ok())
 }
 
-async fn wait_remote_disconnect(
+pub(crate) async fn wait_remote_disconnect(
     mux_closed: &mut oneshot::Receiver<Result<()>>,
     right_closed: &mut oneshot::Receiver<anyhow::Error>,
 ) -> anyhow::Error {
@@ -399,12 +381,9 @@ async fn describe_local_agent_exit(
 pub async fn run(args: LeftArgs) -> Result<()> {
     let cfg = load_left_config(&args)?;
 
-    let backend = connect_backend(&cfg.backend).await?;
-    let remote_bin_path = ensure_right_hand(backend.as_ref(), &cfg.provision).await?;
-
-    let (resolved_attachments, remote_attach_dir) = match cfg.mode {
+    match cfg.mode {
         Mode::Local => {
-            let list = cfg
+            let resolved_attachments: Vec<ResolvedAttachment> = cfg
                 .attachments
                 .iter()
                 .map(|a| ResolvedAttachment {
@@ -412,10 +391,71 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                     is_dir: a.is_dir,
                 })
                 .collect();
-            (list, None)
+            let attached_prompt = format_attached_files_prompt(&resolved_attachments);
+
+            let agent_command = cfg.agent.command.clone();
+            let agent_args = cfg.agent.args.clone();
+            let agent_env = cfg.agent.env.clone();
+            let strip_client_capabilities = cfg.agent.strip_client_capabilities;
+            let remote_server_name = cfg.remote_mcp.server_name.clone();
+
+            let (supervisor, right_handle) = LocalRightSupervisor::connect_initial(cfg).await?;
+
+            let sock_path = PathBuf::from(format!("/tmp/hand-left-{}.sock", std::process::id()));
+            let (listener, _sock_guard) = bind_private_socket(&sock_path)?;
+            spawn_local_mcp_uds_router(listener, right_handle);
+
+            let local_exe = std::env::current_exe()
+                .context("failed to determine local hand executable path")?;
+
+            let mut cmd = Command::new(&agent_command);
+            cmd.args(&agent_args)
+                .envs(agent_env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn local agent `{agent_command}`"))?;
+
+            let agent_stdin = child.stdin.take().expect("local agent stdin piped");
+            let agent_stdout = child.stdout.take().expect("local agent stdout piped");
+
+            let proxy = run_acp_proxy(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                agent_stdout,
+                agent_stdin,
+                strip_client_capabilities,
+                attached_prompt,
+                AcpProxyMode::Local {
+                    local_exe,
+                    left_socket: sock_path.to_string_lossy().to_string(),
+                    remote_server_name,
+                },
+            );
+
+            let res = tokio::select! {
+                r = proxy => match r {
+                    Ok(AcpProxyExit::ClientClosed) => Ok(()),
+                    Ok(AcpProxyExit::AgentClosed) => {
+                        Err(describe_local_agent_exit(&agent_command, &mut child).await)
+                    }
+                    Err(err) => Err(err),
+                },
+                err = supervisor.run_until_fatal() => Err(err),
+                _ = wait_for_shutdown_signal() => Ok(()),
+            };
+            let _ = child.kill().await;
+            res
         }
         Mode::Remote => {
-            if cfg.attachments.is_empty() {
+            let backend = connect_backend(&cfg.backend).await?;
+            let remote_bin_path = ensure_right_hand(backend.as_ref(), &cfg.provision).await?;
+
+            let (resolved_attachments, remote_attach_dir) = if cfg.attachments.is_empty() {
                 (Vec::new(), None)
             } else {
                 let nanos = SystemTime::now()
@@ -428,141 +468,59 @@ pub async fn run(args: LeftArgs) -> Result<()> {
                     .await
                     .context("failed to upload attached files to remote host")?;
                 (uploaded, Some(dir))
-            }
-        }
-    };
-    let attached_prompt = format_attached_files_prompt(&resolved_attachments);
-
-    let right_stream = backend.spawn_right(&remote_bin_path).await?;
-    let mut right_closed = right_stream.closed;
-
-    // Forward remote right-hand stderr to local stderr with [right] prefix.
-    let stderr_reader = right_stream.stderr;
-    let stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr_reader);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    eprintln!("[right] {trimmed}");
-                }
-            }
-        }
-    });
-
-    let mut mux = start_mux(right_stream.io, YamuxMode::Client);
-
-    let init_req = match cfg.mode {
-        Mode::Local => InitRequest::Local {
-            server_name: cfg.remote_mcp.server_name.clone(),
-            remote_cwd: cfg.agent.cwd.clone(),
-            tools: cfg.remote_mcp.tools.clone(),
-            shell: cfg.remote_mcp.shell.clone(),
-        },
-        Mode::Remote => InitRequest::Remote {
-            command: cfg.agent.command.clone(),
-            args: cfg.agent.args.clone(),
-            env: cfg.agent.env.clone(),
-            cwd: cfg.agent.cwd.clone(),
-            attach_dir: remote_attach_dir,
-        },
-    };
-
-    let ctrl_resp: ControlResponse = match async {
-        let mut ctrl_stream = mux
-            .opener
-            .open_stream(&StreamHeader::Control)
-            .await
-            .context("failed to open control stream to right hand")?;
-        write_json_line(&mut ctrl_stream, &init_req).await?;
-        let resp: ControlResponse = read_json_line(&mut ctrl_stream)
-            .await
-            .context("failed reading control response from right hand")?;
-        let _ = ctrl_stream.shutdown().await;
-        Ok::<_, anyhow::Error>(resp)
-    }
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            let err =
-                match recv_right_closed(&mut right_closed, Duration::from_millis(500)).await {
-                    Some(cause) => err.context(format!("{cause:#}")),
-                    None => err,
-                };
-            drain_remote_stderr(stderr_task).await;
-            return Err(err);
-        }
-    };
-
-    let init_resp = match ctrl_resp {
-        ControlResponse::Ok(resp) => resp,
-        ControlResponse::Error { message } => {
-            drain_remote_stderr(stderr_task).await;
-            bail!("right hand initialization failed: {message}");
-        }
-    };
-
-    match cfg.mode {
-        Mode::Local => {
-            let sock_path = PathBuf::from(format!("/tmp/hand-left-{}.sock", std::process::id()));
-            let (listener, _sock_guard) = bind_private_socket(&sock_path)?;
-            spawn_left_uds_router(listener, mux.opener.clone());
-
-            let local_exe = std::env::current_exe()
-                .context("failed to determine local hand executable path")?;
-
-            let mut cmd = Command::new(&cfg.agent.command);
-            cmd.args(&cfg.agent.args)
-                .envs(cfg.agent.env.iter().map(|(k, v)| (k, v)))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true);
-
-            let mut child = cmd.spawn().with_context(|| {
-                format!("failed to spawn local agent `{}`", cfg.agent.command)
-            })?;
-
-            let agent_stdin = child.stdin.take().expect("local agent stdin piped");
-            let agent_stdout = child.stdout.take().expect("local agent stdout piped");
-
-            let proxy = run_acp_proxy(
-                tokio::io::stdin(),
-                tokio::io::stdout(),
-                agent_stdout,
-                agent_stdin,
-                cfg.agent.strip_client_capabilities,
-                attached_prompt,
-                AcpProxyMode::Local {
-                    local_exe,
-                    left_socket: sock_path.to_string_lossy().to_string(),
-                    remote_server_name: cfg.remote_mcp.server_name,
-                },
-            );
-
-            let mut mux_closed = mux.closed;
-            let res = tokio::select! {
-                r = proxy => match r {
-                    Ok(AcpProxyExit::ClientClosed) => Ok(()),
-                    Ok(AcpProxyExit::AgentClosed) => {
-                        Err(describe_local_agent_exit(&cfg.agent.command, &mut child).await)
-                    }
-                    Err(err) => Err(err),
-                },
-                err = wait_remote_disconnect(&mut mux_closed, &mut right_closed) => Err(err),
-                _ = wait_for_shutdown_signal() => Ok(()),
             };
-            let _ = child.kill().await;
-            if res.is_err() {
-                drain_remote_stderr(stderr_task).await;
+            let attached_prompt = format_attached_files_prompt(&resolved_attachments);
+
+            let right_stream = backend.spawn_right(&remote_bin_path).await?;
+            let mut right_closed = right_stream.closed;
+            let stderr_task = spawn_remote_stderr_forwarder(right_stream.stderr);
+
+            let mut mux = start_mux(right_stream.io, YamuxMode::Client);
+
+            let init_req = InitRequest::Remote {
+                command: cfg.agent.command.clone(),
+                args: cfg.agent.args.clone(),
+                env: cfg.agent.env.clone(),
+                cwd: cfg.agent.cwd.clone(),
+                attach_dir: remote_attach_dir,
+            };
+
+            let ctrl_resp: ControlResponse = match async {
+                let mut ctrl_stream = mux
+                    .opener
+                    .open_stream(&StreamHeader::Control)
+                    .await
+                    .context("failed to open control stream to right hand")?;
+                write_json_line(&mut ctrl_stream, &init_req).await?;
+                let resp: ControlResponse = read_json_line(&mut ctrl_stream)
+                    .await
+                    .context("failed reading control response from right hand")?;
+                let _ = ctrl_stream.shutdown().await;
+                Ok::<_, anyhow::Error>(resp)
             }
-            res
-        }
-        Mode::Remote => {
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let err =
+                        match recv_right_closed(&mut right_closed, Duration::from_millis(500)).await
+                        {
+                            Some(cause) => err.context(format!("{cause:#}")),
+                            None => err,
+                        };
+                    drain_remote_stderr(stderr_task).await;
+                    return Err(err);
+                }
+            };
+
+            let init_resp = match ctrl_resp {
+                ControlResponse::Ok(resp) => resp,
+                ControlResponse::Error { message } => {
+                    drain_remote_stderr(stderr_task).await;
+                    bail!("right hand initialization failed: {message}");
+                }
+            };
+
             let remote_socket = init_resp.remote_socket.ok_or_else(|| {
                 anyhow!("right hand did not return remote_socket in remote mode")
             })?;

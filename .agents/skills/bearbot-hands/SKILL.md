@@ -42,7 +42,7 @@ cwd = "/root"                # 目标机上的工作目录，必须存在
 - `[agent].command` 是**目标机上的路径**，由远端 `hand right` 拉起；`args` 按 argv 传，不过 shell。
 - bearbot 的 `session/new` 里 `cwd` 会被 `hand` 换成目标机 `cwd`；宿主 MCP 工具（bearbot 侧）会被改写成目标机上的 `hand mcp-bridge` 再反向代理回本地。同时 `hand` 会注入提供 `list_tools` 的 `remote` MCP 服务器（若宿主服务器已占用 `remote` 名称则顺延为 `remote-1`），并在 `systemPrompt` 中追加所有桥接和注入的 MCP 服务器名称及 `list_tools` 说明，供对端 agent 查询全部工具名称与描述。
 - 如果目标链路抖动导致 hand 探测/自动部署失败：`hand` 首次会按自身二进制 SHA-256 前 16 位探测 `~/.cache/bb-hands/hand-<hash>`，不存在时用 SFTP 上传 21MB 左右二进制。链路慢/易断时可在目标机预先放置同哈希可执行文件（本地 gzip 后断点上传、远端解压 chmod 755）即可跳过部署。
-- 需要 SSH 认证失败/代理排查时：先确认到目标 22 的 TCP/代理 CONNECT 能读到 `SSH-2.0-...` banner；`hand` 自己不会重试重连，链路断了需要外部重派或恢复。
+- 需要 SSH 认证失败/代理排查时：先确认到目标 22 的 TCP/代理 CONNECT 能读到 `SSH-2.0-...` banner；`mode = "remote"` 链路断了不会自动重连，需要外部重派或恢复。
 
 ## 3. wrapper：把 bearbot 的 attachedFiles 转成 `--attach`
 
@@ -124,9 +124,14 @@ args = ["--disallowedTools", "Read,Write,Edit,Bash,Glob,Grep"]
 server_name = "remote"
 shell = ["/bin/bash", "-c"]
 tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
+
+[reconnect]
+max_attempts = 3
+initial_delay_ms = 500
+max_delay_ms = 5000
 ```
 
-也可以不建 bearbot 子代理，直接起 `hand left --profile <local-profile>` 接任意 ACP 客户端。注意 `mode=local` 要求本地有可执行的 ACP agent；local 模式的 `[agent].command` 是本地路径。右手内置 MCP 始终额外提供 `list_tools` 工具，并在 `systemPrompt` 中追加右手 MCP 名称与 `list_tools` 说明。
+也可以不建 bearbot 子代理，直接起 `hand left --profile <local-profile>` 接任意 ACP 客户端。注意 `mode=local` 要求本地有可执行的 ACP agent；local 模式的 `[agent].command` 是本地路径。右手内置 MCP 始终额外提供 `list_tools` 工具，并在 `systemPrompt` 中追加右手 MCP 名称与 `list_tools` 说明。`mode = "local"` 运行期间若 SSH 断链，左手会按 `[reconnect]` 自动重连并在重连成功后以 `tools/call` 失败反馈断链与重试信息（同时恢复 `set_cwd` 目录）；全部重试失败时按旧行为非零退出。
 
 ## 6. 排错速查
 

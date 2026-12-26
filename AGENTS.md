@@ -31,8 +31,10 @@ src/
 │   └── ssh.rs                          # SshBackend（russh / russh-sftp / ssh2-config，含 ProxyJump、ProxyCommand、ssh-agent、心跳保活）
 ├── mux.rs                              # yamux 多路复用会话、StreamHeader 与不超额缓冲的行读取
 ├── acp.rs                              # ACP NDJSON 代理（initialize 能力裁剪、会话建立请求改写与附件说明注入）
-├── left.rs                             # 左手主流程、本地 Unix Domain Socket 路由与本地宿主 MCP 桥接（stdio / HTTP / SSE）
+├── left.rs                             # 左手主流程、本地 Unix Domain Socket 监听与本地宿主 MCP 桥接（stdio / HTTP / SSE）
+├── local_right.rs                      # local 模式远端连接自动重连管理器（LocalRightSupervisor）与本地 rmcp 代理（LocalRightMcpProxy）
 ├── right.rs                            # 右手主流程、控制流握手、对端 Agent 进程组管理与对端 Unix Domain Socket 路由
+├── mcp_left.rs                         # 左手内置 rmcp 服务器（remote 模式 list_tools 聚合）与工具列表格式化
 ├── mcp_right.rs                        # 右手内置 rmcp 服务器（read / write / edit / grep / glob / bash / set_cwd / list_tools）
 └── mcp_bridge.rs                       # mcp-bridge 子命令（stdio 与 Unix Domain Socket 双向转发）
 tests/
@@ -94,7 +96,7 @@ cargo test --test e2e_ssh <test_name> -- --nocapture
 
 ### 错误处理、断链检测与资源清理
 
-- 遵循快速失败原则：认证失败、主机密钥校验失败、平台架构不匹配、透传环境变量缺失、附件路径缺失、连接超时或对端异常退出时，直接返回清晰错误并以非零状态码退出。
+- 遵循快速失败原则：认证失败、主机密钥校验失败、平台架构不匹配、透传环境变量缺失、附件路径缺失、初始连接超时或对端异常退出时，直接返回清晰错误并以非零状态码退出。`mode = "local"` 在初始握手成功后启用 `[reconnect]` 自动重连（默认 `max_attempts = 3`），重连成功后将网络断链错误与重试信息以 MCP `tools/call` 失败反馈给本地 Agent，全部重试失败则按旧行为非零退出。
 - `SshBackend` 默认启用连接超时（`DEFAULT_CONNECT_TIMEOUT = 30s`）、心跳保活与不活动超时（`DEFAULT_KEEPALIVE_INTERVAL = 10s`、`DEFAULT_KEEPALIVE_MAX = 3`），优先采用 `ssh_config` 中的对应参数；断链原因通过 `DisconnectState` 与 `RightStream.closed` 汇总并上报。
 - `src/main.rs` 末尾调用 `rt.shutdown_background()` 退出运行时，避免进程退出时阻塞在无法取消的 `tokio::io::stdin()` 后台读取线程上。
 - 本地与对端的 Unix Domain Socket 均须设置 `0600` 权限并通过 `SocketGuard` 在退出时删除；对端临时附件目录通过 `DirGuard` 在退出时删除。

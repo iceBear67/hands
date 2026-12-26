@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -1973,6 +1974,8 @@ enum ProxyAction {
 struct ControllableTcpProxy {
     port: u16,
     state_tx: tokio::sync::watch::Sender<ProxyAction>,
+    dropped_count: Arc<AtomicUsize>,
+    forwarded_count: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1983,6 +1986,10 @@ impl ControllableTcpProxy {
             .expect("bind tcp proxy");
         let port = listener.local_addr().unwrap().port();
         let (state_tx, state_rx) = tokio::sync::watch::channel(ProxyAction::Forward);
+        let dropped_count = Arc::new(AtomicUsize::new(0));
+        let forwarded_count = Arc::new(AtomicUsize::new(0));
+        let dropped_c = Arc::clone(&dropped_count);
+        let forwarded_c = Arc::clone(&forwarded_count);
 
         let task = tokio::spawn(async move {
             loop {
@@ -1990,10 +1997,14 @@ impl ControllableTcpProxy {
                     break;
                 };
                 let rx = state_rx.clone();
+                let dropped_c = Arc::clone(&dropped_c);
+                let forwarded_c = Arc::clone(&forwarded_c);
                 tokio::spawn(async move {
                     if *rx.borrow() == ProxyAction::Drop {
+                        dropped_c.fetch_add(1, Ordering::SeqCst);
                         return;
                     }
+                    forwarded_c.fetch_add(1, Ordering::SeqCst);
                     let Ok(upstream) = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port))
                         .await
                     else {
@@ -2092,12 +2103,38 @@ impl ControllableTcpProxy {
         Self {
             port,
             state_tx,
+            dropped_count,
+            forwarded_count,
             task,
         }
     }
 
     fn set_action(&self, action: ProxyAction) {
         let _ = self.state_tx.send(action);
+    }
+
+    async fn wait_for_dropped(&self, min: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.dropped_count.load(Ordering::SeqCst) < min {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for proxy dropped_count >= {min} (got {})",
+                self.dropped_count.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_forwarded(&self, min: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.forwarded_count.load(Ordering::SeqCst) < min {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for proxy forwarded_count >= {min} (got {})",
+                self.forwarded_count.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -2155,7 +2192,7 @@ async fn test_local_mode_flaky_stall_survives_and_blackhole_exits_nonzero() {
         &sshd,
         work.path(),
         proxy.port,
-        "ServerAliveInterval 1\nServerAliveCountMax 2",
+        "ServerAliveInterval 1\nServerAliveCountMax 2\nConnectTimeout 1",
     );
 
     let profile_path = work.path().join("local-flaky.toml");
@@ -2246,9 +2283,9 @@ tools = ["bash"]
         "expected session to survive brief jitter, got: {mcp_resp}"
     );
 
-    // 2. Permanent blackhole while client stdin stays open -> left hand must detect and exit non-zero
+    // 2. Permanent blackhole while client stdin stays open -> left hand retries and then exits non-zero
     proxy.set_action(ProxyAction::Blackhole);
-    let status = tokio::time::timeout(Duration::from_secs(12), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
         .expect("local mode hand left hung after SSH blackhole")
         .expect("wait hand left");
@@ -3103,4 +3140,754 @@ tools = ["read", "bash"]
         .expect("restricted hand left did not exit")
         .expect("wait restricted hand left");
     assert!(r_status.success(), "restricted hand left exited with {r_status}");
+}
+
+// Persistent-MCP Python ACP agent that keeps one `hand mcp-bridge` subprocess alive across calls
+const PERSISTENT_MCP_AGENT_SCRIPT: &str = r#"
+import json
+import os
+import subprocess
+import sys
+
+state = {
+    "mcp_servers": {},
+    "open_proc": None,
+    "next_mcp_id": 1,
+}
+
+def mcp_send(obj):
+    proc = state["open_proc"]
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+
+def mcp_recv():
+    proc = state["open_proc"]
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            err = proc.stderr.read()
+            return {"eof": True, "stderr": err}
+        line = line.strip()
+        if not line:
+            continue
+        return json.loads(line)
+
+def next_id():
+    i = state["next_mcp_id"]
+    state["next_mcp_id"] += 1
+    return i
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params", {})
+
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}
+    elif method in ("session/new", "session/load", "session/fork", "session/resume"):
+        for s in params.get("mcpServers", []):
+            state["mcp_servers"][s["name"]] = s
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"mcpServers": params.get("mcpServers", [])}}
+    elif method == "test/mcp_open":
+        srv = state["mcp_servers"][params["server"]]
+        env = os.environ.copy()
+        for item in srv.get("env", []):
+            env[item["name"]] = item["value"]
+        state["open_proc"] = subprocess.Popen(
+            [srv["command"]] + srv.get("args", []),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        mcp_send({
+            "jsonrpc": "2.0",
+            "id": next_id(),
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "persistent-test-agent", "version": "0.1.0"},
+            },
+        })
+        init_resp = mcp_recv()
+        mcp_send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": init_resp}
+    elif method == "test/mcp_list_tools":
+        mcp_send({"jsonrpc": "2.0", "id": next_id(), "method": "tools/list", "params": {}})
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": mcp_recv()}
+    elif method == "test/mcp_call":
+        mcp_send({
+            "jsonrpc": "2.0",
+            "id": next_id(),
+            "method": "tools/call",
+            "params": {"name": params["name"], "arguments": params.get("arguments", {})},
+        })
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": mcp_recv()}
+    elif method == "test/mcp_close":
+        proc = state["open_proc"]
+        state["open_proc"] = None
+        if proc is not None:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"closed": True}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"echoMethod": method}}
+
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn test_local_mode_auto_reconnect_inflight_and_cwd_preserved() {
+    let sshd = TestSshd::start().await;
+    let proxy = ControllableTcpProxy::start(sshd.port).await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    let sub_dir = remote_workspace.join("sub_project");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let canonical_sub = std::fs::canonicalize(&sub_dir).unwrap();
+    let marker = work.path().join("inflight.started");
+
+    let agent_script = work.path().join("persistent_agent.py");
+    std::fs::write(&agent_script, PERSISTENT_MCP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = write_proxy_ssh_config(
+        &sshd,
+        work.path(),
+        proxy.port,
+        "ServerAliveInterval 1\nServerAliveCountMax 2\nConnectTimeout 1",
+    );
+
+    let profile_path = work.path().join("local-reconnect-inflight.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "remote_tools"
+shell = ["/bin/sh", "-c"]
+tools = ["bash", "set_cwd", "read"]
+
+[reconnect]
+max_attempts = 3
+initial_delay_ms = 200
+max_delay_ms = 500
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            remote_workspace.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "flakybox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hand left (reconnect inflight)");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp", "mcpServers": []}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    // Open ONE persistent hand mcp-bridge process
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "test/mcp_open", "params": {"server": "remote_tools"}}),
+    )
+    .await;
+    let open_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(open_resp["result"]["result"]["serverInfo"]["name"], json!("bb-hands-right"));
+
+    // Change cwd to sub_project before disconnect
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "test/mcp_call",
+            "params": { "name": "set_cwd", "arguments": { "path": sub_dir.to_str().unwrap() } }
+        }),
+    )
+    .await;
+    let cwd_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(cwd_resp["result"]["result"]["isError"], json!(false));
+
+    // Launch an in-flight bash command that signals when it starts running on hand right
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "test/mcp_call",
+            "params": {
+                "name": "bash",
+                "arguments": {
+                    "command": format!("touch '{}' && sleep 15 && echo should_not_complete", marker.display())
+                }
+            }
+        }),
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for remote bash command to start"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Drop the SSH connection while the tool call is in flight; let attempt 1 fail, then allow attempt 2
+    proxy.set_action(ProxyAction::Drop);
+    proxy.wait_for_dropped(1, Duration::from_secs(10)).await;
+    proxy.set_action(ProxyAction::Forward);
+
+    // The in-flight tool call must return a structured MCP tool error AFTER auto-reconnect succeeds
+    let inflight_resp = recv_json_line(&mut stdout).await;
+    assert!(
+        inflight_resp["result"].get("eof").is_none(),
+        "persistent mcp-bridge unexpectedly hit EOF during reconnect: {inflight_resp}"
+    );
+    assert_eq!(
+        inflight_resp["result"]["result"]["isError"],
+        json!(true),
+        "expected interrupted tool call to return isError=true, got: {inflight_resp}"
+    );
+    let err_text = inflight_resp["result"]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        err_text.contains("bash")
+            && err_text.contains("network disconnect")
+            && err_text.contains("attempt 1")
+            && err_text.contains("succeeded on attempt 2/3")
+            && err_text.contains(&canonical_sub.display().to_string()),
+        "unexpected reconnect error report: {err_text}"
+    );
+
+    // Subsequent tool call on the SAME persistent mcp-bridge must succeed with preserved cwd
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "test/mcp_call",
+            "params": { "name": "bash", "arguments": { "command": "pwd && echo recovered_ok" } }
+        }),
+    )
+    .await;
+    let recovered_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        recovered_resp["result"]["result"]["isError"],
+        json!(false),
+        "expected post-reconnect tool call to succeed, got: {recovered_resp}"
+    );
+    let recovered_text = recovered_resp["result"]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("recovered text");
+    assert!(
+        recovered_text.contains(&canonical_sub.display().to_string())
+            && recovered_text.contains("recovered_ok"),
+        "expected restored cwd and command output, got: {recovered_text}"
+    );
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 7, "method": "test/mcp_close", "params": {}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left did not exit after client closed")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
+}
+
+#[tokio::test]
+async fn test_local_mode_auto_reconnect_idle_disconnect_reports_on_next_tool_call() {
+    let sshd = TestSshd::start().await;
+    let proxy = ControllableTcpProxy::start(sshd.port).await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("persistent_agent.py");
+    std::fs::write(&agent_script, PERSISTENT_MCP_AGENT_SCRIPT).unwrap();
+
+    let ssh_cfg = write_proxy_ssh_config(
+        &sshd,
+        work.path(),
+        proxy.port,
+        "ServerAliveInterval 1\nServerAliveCountMax 2\nConnectTimeout 1",
+    );
+
+    let profile_path = work.path().join("local-reconnect-idle.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "remote_tools"
+shell = ["/bin/sh", "-c"]
+tools = ["bash"]
+
+[reconnect]
+max_attempts = 3
+initial_delay_ms = 150
+max_delay_ms = 400
+"#,
+            remote_cache.display(),
+            agent_script.display(),
+            remote_workspace.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut child = TokioCommand::new(hand_bin())
+        .args([
+            "left",
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--ssh-config",
+            ssh_cfg.to_str().unwrap(),
+            "flakybox",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hand left (reconnect idle)");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp", "mcpServers": []}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "test/mcp_open", "params": {"server": "remote_tools"}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "test/mcp_call",
+            "params": { "name": "bash", "arguments": { "command": "echo before_idle_drop" } }
+        }),
+    )
+    .await;
+    let first_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(first_resp["result"]["result"]["isError"], json!(false));
+
+    // Disconnect while completely idle; fail attempt 1, allow attempt 2 to reconnect
+    proxy.set_action(ProxyAction::Drop);
+    proxy.wait_for_dropped(1, Duration::from_secs(10)).await;
+    proxy.set_action(ProxyAction::Forward);
+    proxy.wait_for_forwarded(2, Duration::from_secs(10)).await;
+
+    // tools/list waits for reconnect if still finalizing and must succeed without consuming the report
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "test/mcp_list_tools", "params": {}}),
+    )
+    .await;
+    let list_resp = recv_json_line(&mut stdout).await;
+    let listed_tools: Vec<&str> = list_resp["result"]["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_tools, vec!["bash", "list_tools"]);
+
+    // First tools/call after idle auto-reconnect reports disconnect + retry details as tool failure
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "test/mcp_call",
+            "params": { "name": "bash", "arguments": { "command": "echo after_idle_drop" } }
+        }),
+    )
+    .await;
+    let notice_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(
+        notice_resp["result"]["result"]["isError"],
+        json!(true),
+        "expected first tool call after idle reconnect to report isError=true, got: {notice_resp}"
+    );
+    let notice_text = notice_resp["result"]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("notice text");
+    assert!(
+        notice_text.contains("was not executed")
+            && notice_text.contains("attempt 1")
+            && notice_text.contains("succeeded on attempt 2/3"),
+        "unexpected idle reconnect notice: {notice_text}"
+    );
+
+    // Retry of the tool call executes normally on the reconnected session
+    send_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "test/mcp_call",
+            "params": { "name": "bash", "arguments": { "command": "echo after_idle_drop" } }
+        }),
+    )
+    .await;
+    let retry_resp = recv_json_line(&mut stdout).await;
+    assert_eq!(retry_resp["result"]["result"]["isError"], json!(false));
+    assert!(
+        retry_resp["result"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("after_idle_drop"),
+        "expected retry call output, got: {retry_resp}"
+    );
+
+    send_json_line(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 8, "method": "test/mcp_close", "params": {}}),
+    )
+    .await;
+    let _ = recv_json_line(&mut stdout).await;
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hand left did not exit")
+        .expect("wait hand left");
+    assert!(status.success(), "hand left exited with {status}");
+}
+
+#[tokio::test]
+async fn test_local_mode_auto_reconnect_exhausted_and_disabled_abort() {
+    let sshd = TestSshd::start().await;
+    let work = TempDir::new().unwrap();
+    let remote_cache = work.path().join("remote-cache");
+    let remote_workspace = work.path().join("remote-ws");
+    std::fs::create_dir_all(&remote_workspace).unwrap();
+
+    let agent_script = work.path().join("persistent_agent.py");
+    std::fs::write(&agent_script, PERSISTENT_MCP_AGENT_SCRIPT).unwrap();
+
+    // 1. Retries exhausted while tool call is in-flight -> abort non-zero with old behavior
+    {
+        let proxy = ControllableTcpProxy::start(sshd.port).await;
+        let marker = work.path().join("exhausted.started");
+        let ssh_cfg = write_proxy_ssh_config(
+            &sshd,
+            work.path(),
+            proxy.port,
+            "ServerAliveInterval 1\nServerAliveCountMax 2\nConnectTimeout 1",
+        );
+
+        let profile_path = work.path().join("local-reconnect-exhausted.toml");
+        std::fs::write(
+            &profile_path,
+            format!(
+                r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[remote_mcp]
+server_name = "remote_tools"
+shell = ["/bin/sh", "-c"]
+tools = ["bash"]
+
+[reconnect]
+max_attempts = 2
+initial_delay_ms = 100
+max_delay_ms = 200
+"#,
+                remote_cache.display(),
+                agent_script.display(),
+                remote_workspace.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut child = TokioCommand::new(hand_bin())
+            .args([
+                "left",
+                "--profile",
+                profile_path.to_str().unwrap(),
+                "--ssh-config",
+                ssh_cfg.to_str().unwrap(),
+                "flakybox",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hand left (reconnect exhausted)");
+
+        let left_pid = child.id().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let _ = recv_json_line(&mut stdout).await;
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp", "mcpServers": []}}),
+        )
+        .await;
+        let _ = recv_json_line(&mut stdout).await;
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "test/mcp_open", "params": {"server": "remote_tools"}}),
+        )
+        .await;
+        let _ = recv_json_line(&mut stdout).await;
+
+        send_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "test/mcp_call",
+                "params": {
+                    "name": "bash",
+                    "arguments": { "command": format!("touch '{}' && sleep 15", marker.display()) }
+                }
+            }),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "command did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Permanent drop -> 2 retries fail -> hand left aborts non-zero
+        proxy.set_action(ProxyAction::Drop);
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .expect("hand left hung after reconnect exhaustion")
+            .expect("wait hand left");
+
+        let mut stderr_buf = Vec::new();
+        let _ = stderr.read_to_end(&mut stderr_buf).await;
+        let stderr_text = String::from_utf8_lossy(&stderr_buf);
+
+        assert!(!status.success(), "expected non-zero exit; stderr={stderr_text}");
+        assert!(
+            proxy.dropped_count.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 retry attempts against proxy"
+        );
+        assert!(
+            stderr_text.contains("auto-reconnect failed after 2 attempt(s)")
+                && stderr_text.contains("attempt 1")
+                && stderr_text.contains("attempt 2"),
+            "expected retry failure details on stderr, got: {stderr_text}"
+        );
+        assert!(
+            !PathBuf::from(format!("/tmp/hand-left-{left_pid}.sock")).exists(),
+            "left UDS socket was not cleaned up on reconnect abort"
+        );
+        drop(stdin);
+    }
+
+    // 2. max_attempts = 0 disables auto-reconnect and aborts immediately without retry
+    {
+        let proxy = ControllableTcpProxy::start(sshd.port).await;
+        let ssh_cfg = write_proxy_ssh_config(
+            &sshd,
+            work.path(),
+            proxy.port,
+            "ServerAliveInterval 1\nServerAliveCountMax 2\nConnectTimeout 1",
+        );
+
+        let profile_path = work.path().join("local-reconnect-disabled.toml");
+        std::fs::write(
+            &profile_path,
+            format!(
+                r#"
+mode = "local"
+
+[provision]
+remote_cache_dir = "{}"
+
+[agent]
+command = "python3"
+args = ["-u", "{}"]
+cwd = "{}"
+
+[reconnect]
+max_attempts = 0
+"#,
+                remote_cache.display(),
+                agent_script.display(),
+                remote_workspace.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut child = TokioCommand::new(hand_bin())
+            .args([
+                "left",
+                "--profile",
+                profile_path.to_str().unwrap(),
+                "--ssh-config",
+                ssh_cfg.to_str().unwrap(),
+                "flakybox",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hand left (reconnect disabled)");
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        send_json_line(
+            &mut stdin,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        let _ = recv_json_line(&mut stdout).await;
+
+        proxy.set_action(ProxyAction::Drop);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("hand left hung with max_attempts = 0")
+            .expect("wait hand left");
+        assert!(!status.success(), "expected non-zero exit when reconnect disabled");
+        assert_eq!(
+            proxy.dropped_count.load(Ordering::SeqCst),
+            0,
+            "expected zero reconnect attempts when max_attempts = 0"
+        );
+        drop(stdin);
+    }
+
+    // 3. Invalid [reconnect] config (max_delay_ms < initial_delay_ms) fails fast
+    {
+        let bad_profile = work.path().join("local-reconnect-invalid.toml");
+        std::fs::write(
+            &bad_profile,
+            r#"
+mode = "local"
+
+[backend]
+type = "ssh"
+target = "127.0.0.1"
+
+[agent]
+command = "true"
+
+[reconnect]
+max_attempts = 3
+initial_delay_ms = 1000
+max_delay_ms = 500
+"#,
+        )
+        .unwrap();
+
+        let out = TokioCommand::new(hand_bin())
+            .args(["left", "--profile", bad_profile.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("run hand left with invalid reconnect config");
+        assert!(!out.status.success(), "invalid reconnect config must fail fast");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("max_delay_ms"),
+            "expected max_delay_ms error, got: {stderr}"
+        );
+    }
 }

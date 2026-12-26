@@ -26,7 +26,7 @@ flowchart LR
 3. 左手按 profile 配置在本地启动目标 Agent 进程（命令行参数中关闭内置的文件读写与命令执行工具），并创建本地临时 Unix Domain Socket。
 4. 左手转发 `initialize` 请求，默认清除 `clientCapabilities.fs` 与 `clientCapabilities.terminal`，防止本地 Agent 通过 ACP 客户端能力回调本地文件系统或本地终端。
 5. 当收到会话建立请求（`session/new`、`session/load`、`session/fork`、`session/resume`）时，左手保留本地客户端原本传入的 `mcpServers`，在列表中追加指向右手 MCP 服务器的 `McpServer::Stdio` 配置（命令为本地 `hand mcp-bridge --socket <left_sock> --route right`），并在 `systemPrompt` 中追加该 MCP 服务器名称与 `list_tools` 说明。
-6. 本地 Agent 调用远程工具时，`hand mcp-bridge` 连接左手 Unix Domain Socket，左手打开一条 `mcp_right` 类型的 `yamux` 流直连右手内置的 `rmcp` 服务器，工具调用最终在目标环境内执行。
+6. 本地 Agent 调用远程工具时，`hand mcp-bridge` 连接左手 Unix Domain Socket，左手通过本地 `rmcp` 代理（`local_right.rs`）转发到 `mcp_right` `yamux` 流上的右手内置 `rmcp` 服务器。若运行期间远端连接意外断开，左手保持本地 UDS 与 `hand mcp-bridge` 会话不断开并按 `[reconnect]` 配置指数退避自动重连（恢复最近一次 `set_cwd` 目录）；重连成功后，将断链网络错误与重试结果以 `tools/call` 失败（`isError: true`）反馈给本地 Agent；若重试全部失败，则终止本地 Agent 并以非零状态码退出。
 
 ### 1.2 模式二：Agent 在目标环境（`mode = "remote"`）
 
@@ -148,6 +148,12 @@ ANTHROPIC_BASE_URL = "https://api.example.com"
 server_name = "remote"                      # 注入到 mcpServers 的名称，默认 "remote"
 shell = ["/bin/bash", "-c"]                 # bash 工具使用的命令解释器，默认 ["/bin/bash", "-c"]
 tools = ["read", "write", "edit", "grep", "glob", "bash", "set_cwd"]
+
+# 可选：仅 local 模式生效，配置远端断链自动重连（max_attempts = 0 禁用自动重连）
+[reconnect]
+max_attempts = 3                            # 每次断链最大重连次数，默认 3
+initial_delay_ms = 500                      # 首次重试等待毫秒数，默认 500
+max_delay_ms = 5000                         # 指数退避上限毫秒数，默认 5000
 ```
 
 ### 2.3 典型使用场景配置示例
@@ -435,7 +441,7 @@ pub struct InitResponse {
 3. 执行标准输入输出与 Unix Domain Socket 的全双工字节转发，任一端到达 EOF 时退出。
 
 收到该连接的手进程读取首行路由标识后：
-- 左手收到 `right`：向右手打开 `{"kind":"mcp_right"}` `yamux` 流，并与该 Unix Domain Socket 双向转发。
+- 左手收到 `right`：在该 Unix Domain Socket 上启动本地 `rmcp` 代理（`LocalRightMcpProxy`），将 `tools/list` 与 `tools/call` 路由到当前受 `LocalRightSupervisor` 托管的 `mcp_right` `yamux` 客户端；断链自动重连期间保持 UDS 连接不关闭，重连成功后通过 `CallToolResult::error` 向 Agent 上报断链与重试详情。
 - 右手收到 `left:<route_id>`：向左手反向打开 `{"kind":"mcp_left","route":"<route_id>"}` `yamux` 流，并与该 Unix Domain Socket 双向转发。
 
 ---
@@ -497,6 +503,7 @@ src/
 ├── mux.rs             # yamux 会话管理与流路由头编解码
 ├── acp.rs             # 统一 ACP NDJSON 代理（initialize 能力裁剪、session setup 的 mcpServers 注入与改写）
 ├── left.rs            # 左手主流程：面向 dyn Backend 编排 local / remote 模式、本地 Unix Domain Socket 监听与宿主 MCP 桥接
+├── local_right.rs     # local 模式远端连接自动重连管理器（LocalRightSupervisor）与本地 rmcp 代理（LocalRightMcpProxy）
 ├── right.rs           # 右手主流程：yamux 服务端、control 握手、目标 Agent 管理与目标 Unix Domain Socket 监听
 ├── mcp_left.rs        # 左手 rmcp 服务器（remote 模式 list_tools 聚合）与共享工具列表格式化
 ├── mcp_right.rs       # 右手 rmcp 服务器：read / write / edit / grep / glob / bash / set_cwd / list_tools 工具实现
